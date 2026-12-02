@@ -94,6 +94,17 @@ class Binding:
     cache_sha256: str
 
 
+@dataclass(frozen=True)
+class GeometryCandidate:
+    token: str
+    binding: Binding
+    cache_path: str
+    log_name: str
+    ego: InitialEgo
+    map_name: str
+    knots: tuple[XY, ...]
+
+
 def membership(doc) -> dict[str, Binding]:
     gate(doc["experiment"] == "drex-train651-route-ac-v1" and doc["split"] == "archived TRAIN; diagnostic"
          and doc["source_sha256"] == ANCHOR, "inventory TRAIN identity mismatch")
@@ -260,7 +271,9 @@ def map_factory_source(factory) -> Path:
     return Path(getfile(unwrap(factory))).resolve()
 
 
-def coverage(args, manifest, root: Path, tick, progress, set_phase) -> dict:
+def coverage(args, manifest, root: Path, tick, progress, set_phase, *,
+             on_candidate: Callable[[GeometryCandidate], None] | None = None,
+             expected_runtime: dict | None = None) -> dict:
     set_phase("runtime identity")
     gate(Path(sys.executable).resolve() == PYTHON.resolve() and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
          and Path.cwd() == REPO and Path(__file__).resolve().parent == REPO / "scripts/drex_drive",
@@ -288,6 +301,8 @@ def coverage(args, manifest, root: Path, tick, progress, set_phase) -> dict:
     runtime = {"trees_sha256": trees, "map_factory_sha256": file_sha(factory, tick),
                "python": platform.python_version(), "machine": platform.machine(), "os": platform.system(),
                "packages": {p: version(p) for p in ("nuplan-devkit", "numpy", "shapely")}}
+    if expected_runtime is not None:
+        gate(runtime == expected_runtime, "runtime differs from pinned snapshot receipt")
     set_phase("archive membership")
     universe = membership(pinned_json(args.inventory, INVENTORY_SHA, "inventory SHA/path mismatch"))
     rows, candidates, anchor = curve_coverage.straight.source_context(PACKAGE, SOURCE)
@@ -321,16 +336,20 @@ def coverage(args, manifest, root: Path, tick, progress, set_phase) -> dict:
             apis[name] = get_maps_api(str(root), args.map_version, name)
         try:
             check_ego(ego)
-            derive_axis(ego, NuPlanPatch(apis[name], ego.origin))
+            axis = derive_axis(ego, NuPlanPatch(apis[name], ego.origin))
         except GeometryError as exc:
             return str(exc)
+        if on_candidate is not None:
+            on_candidate(GeometryCandidate(token, binding, entry["path"], log_name, ego, name, axis.knots))
         return "geometry_candidate"
 
     result = aggregate(universe, screen, tick, progress)
     return {**result, "map_names_seen_count": len(apis), "runtime": runtime}
 
 
-def run(args, started, cpu_started, progress, set_phase) -> dict:
+def run(args, started, cpu_started, progress, set_phase, *,
+        on_candidate: Callable[[GeometryCandidate], None] | None = None,
+        expected_runtime: dict | None = None) -> dict:
     def tick():
         gate(monotonic()-started < args.budget_seconds, "wall budget exceeded")
 
@@ -338,6 +357,10 @@ def run(args, started, cpu_started, progress, set_phase) -> dict:
     set_phase("map manifest / metadata")
     gate(args.mode in MODES, "unknown audit mode")
     snapshot = args.mode == SNAPSHOT_MODE
+    hooks = {}
+    if on_candidate is not None or expected_runtime is not None:
+        gate(snapshot, "candidate callback and parity gate require snapshot mode")
+        hooks = {"on_candidate": on_candidate, "expected_runtime": expected_runtime}
     if snapshot:
         gate(args.map_manifest_sha256 == SNAPSHOT_MANIFEST_SHA,
              "snapshot diagnostic requires the preregistered Astra manifest SHA")
@@ -364,7 +387,7 @@ def run(args, started, cpu_started, progress, set_phase) -> dict:
         result = {"status": "complete", "map_bytes_verified": True, "split": "archived TRAIN; diagnostic",
                   "inventory_sha256": INVENTORY_SHA, "archive_anchor_sha256": ANCHOR, "revision": args.revision,
                   "seed": None, "model": None, "scorer": None,
-                  **coverage(args, manifest, root, tick, progress, set_phase)}
+                  **coverage(args, manifest, root, tick, progress, set_phase, **hooks)}
         set_phase("code bytes / receipt")
         result["code_sha256"] = {name: file_sha(Path(__file__).with_name(name), tick) for name in (
             "map_axis.py", "map_axis_coverage.py", "run_map_axis_coverage.sh", "route_geometry.py",

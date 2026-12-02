@@ -134,6 +134,56 @@ git rev-parse HEAD
 
 Для завершённого аудита нужны `audit_id: drex-train651-map-axis-astra-snapshot-v1`, `status: complete`, `scenes: 651`, `drives: 32` и `outcomes`. При ошибке прислать первую строку `incomplete:` или код выхода; пустой/частичный отчёт не считать результатом. МГУ270 не нужен.
 
+## Техническая проверка кандидатов на Astra
+
+Отдельный этап `drex-train651-map-axis-astra-snapshot-v1/admission`, архивный TRAIN, только диагностика. Вход — завершённый отчёт `drex-map-snapshot-report.vFdwwI/report.json`, ревизия `cb6b9e81dcf30f7f0d76f174bccfa8f4e827fe89`: 651 сцена из 32 поездок, 36 геометрических кандидатов из 22 поездок, семь файлов карты совпали с манифестом текущего снимка. Оператор сообщил 160,006 с wall и 158,81 с CPU; исторические байты карты не подтверждены.
+
+Runner один раз воспроизводит отбор и сверяет все агрегаты и окружение с этим отчётом. SHA отчёта, вычисленный на хосте, проверяет целостность копии, но не удостоверяет происхождение отчёта. Совпадение агрегатов не доказывает совпадение токенов: прежний отчёт был только сводкой. Это первая точная фиксация новой когорты. После фиксации считаются пересечения с прежними 23 прямыми и 22 кандидатами по оси из кеша, по сценам и поездкам. Прежние метки не участвуют в отборе. Техническая проверка использует неизменённую ось, начальное состояние эго и `current_tracked_objects`; проверяет поддержку прогнозного горизонта 5,5 с и проекцию объектов. Ось не достраивается, будущие записи не используются.
+
+**Локальный Windows PowerShell, из корня `D:\DriveSuprim_mpailab`.** Оператор публикует только точный SHA проверенного коммита этой задачи. При несовпадении целевой ветки или отказе push остановитесь; не используйте `--force`.
+
+```powershell
+& {
+    Set-Location -LiteralPath 'D:\DriveSuprim_mpailab' -ErrorAction Stop
+    $rev = Read-Host 'Полный SHA локального коммита аудита допуска'
+    if ($rev -cnotmatch '^[0-9a-f]{40}$') { throw 'Нужен полный SHA' }
+    $branch = git branch --show-current
+    if ($LASTEXITCODE -ne 0 -or $branch -cne 'codex/drex-drive') { throw 'Другая ветка' }
+    $head = git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $head -cne $rev) { throw 'HEAD не совпадает с SHA аудита' }
+    $pending = @(git rev-list "origin/codex/drex-drive..$rev")
+    if ($LASTEXITCODE -ne 0 -or $pending.Count -ne 1 -or $pending[0] -cne $rev) { throw 'Неожиданный диапазон публикации' }
+    $urls = @(git remote get-url --push --all origin)
+    if ($LASTEXITCODE -ne 0 -or $urls.Count -ne 1 -or $urls[0] -cnotmatch '^(https://github\.com/|git@github\.com:|ssh://(git@)?(github\.com|ssh\.github\.com:443)/)egorovyg-lab/DriveSuprim_mpailab(\.git)?$') {
+        throw 'Неожиданный URL origin'
+    }
+    git push origin "${rev}:refs/heads/codex/drex-drive"
+    if ($LASTEXITCODE -ne 0) { throw 'Push не выполнен; Astra не запускать' }
+}
+```
+
+**Хост Astra, Bash.** После успешного push введите полный опубликованный SHA и одобренный лимит одного CPU-прогона (не более 1800 с). Блок синхронизирует checkout только до точного SHA. Runner проверяет тот же SHA в контейнере `egorov_drivesuprim`, использует `/workspace/DriveSuprim` и Python 3.9.23, проверяет входы и создаёт отдельную закрытую папку попытки вне Git.
+
+```bash
+(
+  set -euo pipefail
+  read -r -p 'Полный SHA опубликованного коммита аудита: ' rev
+  read -r -p 'Одобренный лимит CPU-прогона в секундах (до 1800): ' budget
+  [[ $rev =~ ^[0-9a-f]{40}$ && $budget =~ ^[1-9][0-9]{0,3}$ ]] || exit 2
+  (( budget <= 1800 )) || exit 2
+  cd /auto/ws/drivesuprim_workspace/DriveSuprim
+  test "$(git branch --show-current)" = codex/drex-drive
+  dirty=$(git status --porcelain --untracked-files=all -- scripts/drex_drive navsim)
+  test -z "$dirty"
+  git fetch origin refs/heads/codex/drex-drive
+  test "$(git rev-parse FETCH_HEAD)" = "$rev"
+  git merge --ff-only "$rev"
+  bash scripts/drex_drive/run_map_axis_admission.sh "$rev" "$budget"
+)
+```
+
+Успех — выход `0` и `status: complete` в `report.json`. Из вывода можно сообщить `status`, `geometry`, `eligible`, `rejected`, `rejection_reasons`, `geometry_overlaps`, `eligible_overlaps`; **`cohort.json`, `eligibility.json` и локальные логи остаются на Astra**. При `incomplete` сохраните попытку, пришлите первую строку `incomplete:` или код выхода, не перезапускайте автоматически. Ноль технически пригодных сцен — допустимый результат, не сбой. Даже ненулевой результат не разрешает инференс; до одного матчингового smoke A/C нужны отдельно утверждённые модель, контроль на прямых, скорер и ресурсы, а также отдельное разрешение на запуск. Старая процедура [`drex-train651-route-ac-v1`](ROUTE_AC.md) не принимает эту когорту. МГУ270, GPU, PDM и свежие поездки не входят в этот этап.
+
 ## Чекпойнт
 
 30 ноября 2026 г., локальный патч, не опубликован. `python -B -m unittest scripts.drex_drive.test_map_axis -v` — пять синтетических тестов после исправления проверки двух содержащих полос, выход `0`; Bash `-n` и `--help` — `0`. Синтаксис двух Bash-блоков и трёх модулей по грамматике Python 3.9 проверен (`0`). Тесты используют подставную карту и не проверяют API NuPlan или Shapely; Shapely отсутствует в проверенном локальном Python. На Astra карта, манифест и запуск не подтверждены. Следующий шаг — определить фактические пути/версию карты и подтвердить доверенный манифест до CPU-покрытия.
@@ -141,3 +191,5 @@ git rev-parse HEAD
 2 декабря 2026 г., `snapshot-coverage`: шесть синтетических тестов (`python -B -m unittest scripts.drex_drive.test_map_axis -v`), `bash -n` для wrapper и Bash-блока снимка — выход `0`. На Astra ранее пройден только `map-preflight` обычного режима; фактическое покрытие и запуск нового режима не наблюдались. Следующий шаг оператора после публикации точного коммита — диагностический запуск описанного выше снимка.
 
 Попытка оператора на Astra `drex-map-snapshot-report.iAmiX9` (ревизия `a489102`) завершилась `incomplete: runtime identity: TypeError`, проверено `0/651`. Диагностика остановилась в `inspect.getfile()` на `_lru_cache_wrapper` вокруг `get_maps_api`. Локальная поправка разворачивает декоратор перед определением файла; точное сравнение пути, SHA кода, карты и кешей не ослаблены. Семь синтетических тестов (`python -B -m unittest scripts.drex_drive.test_map_axis -v`, включая недекорированный и кешированный вызов проверки) прошли с кодом `0`. Следующий шаг — после публикации исправления один ручной повтор `snapshot-coverage` в новой папке; реальный результат пока не получен.
+
+`drex-train651-map-axis-astra-snapshot-v1/admission`: реализация `map_axis_admission.py`, callback в `map_axis_coverage.py`, launcher `run_map_axis_admission.sh` и синтетические проверки `test_map_axis_admission.py` получены от исполнителя (`ses_dc942df19ffeWrW40YcJBf02pH`), команды выше добавлены владельцем приёмки. Утверждённый scoped Git-preflight: выход `0`, ветка `codex/drex-drive`, индекс пуст. Владелец приёмки подтвердил на Windows: `python -B -m unittest scripts.drex_drive.test_map_axis scripts.drex_drive.test_map_axis_admission -v` — 11 тестов, выход `0`; `bash -n scripts/drex_drive/run_map_axis_admission.sh` — выход `0`. Независимое read-only ревью программной части: `PASS` (`ses_dc93cb9cbffeTEcErdbLx2YdjH`, GPT-6.1 Terra / OpenAI; видел задачу и сообщённые результаты, не прежние рассуждения, не межпровайдерное). Новый этап в штатном контейнере Astra/Python 3.9.23 не испытан. После scoped commit следующий gate — ручной push точной ревизии; затем один CPU-прогон по инструкции выше. Порядок приёмки и доставки: [`RESEARCH_WORKFLOW.md`, §§1–9](../../docs/workflows/RESEARCH_WORKFLOW.md).
