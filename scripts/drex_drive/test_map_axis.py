@@ -1,5 +1,6 @@
 """Synthetic checks; no NuPlan API, Shapely, archive, cache files or GPU."""
 
+from functools import lru_cache
 from math import cos, sin
 from pathlib import Path
 from time import monotonic, process_time
@@ -39,6 +40,14 @@ EGO = InitialEgo(Pose(0., .25, .03), 5., -1., 3., 2.)
 
 
 class MapAxisTests(TestCase):
+    def test_map_factory_source_accepts_lru_cache_wrapper(self):
+        def factory():
+            self.fail("Provenance check must not invoke the factory")
+
+        source = Path(__file__).resolve()
+        self.assertEqual(coverage.map_factory_source(factory), source)
+        self.assertEqual(coverage.map_factory_source(lru_cache()(factory)), source)
+
     def test_snapshot_reuses_exact_byte_gates_but_has_separate_evidence(self):
         root = Path("/synthetic/maps")
         args = Obj(mode=coverage.SNAPSHOT_MODE, map_root=root, map_version="fixture",

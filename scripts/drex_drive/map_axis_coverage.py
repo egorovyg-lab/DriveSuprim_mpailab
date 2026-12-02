@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
 from importlib.util import find_spec
-from inspect import getfile
+from inspect import getfile, unwrap
 from io import BytesIO
 import json
 from math import isfinite
@@ -255,6 +255,11 @@ def aggregate(universe: dict[str, Binding], screen: Callable[[str, Binding], str
             "outcomes": {reason: {"scenes": n, "drives": len(drives[reason])} for reason, n in scenes.items()}}
 
 
+def map_factory_source(factory) -> Path:
+    # NuPlan may expose get_maps_api through an lru_cache wrapper.
+    return Path(getfile(unwrap(factory))).resolve()
+
+
 def coverage(args, manifest, root: Path, tick, progress, set_phase) -> dict:
     set_phase("runtime identity")
     gate(Path(sys.executable).resolve() == PYTHON.resolve() and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
@@ -278,7 +283,7 @@ def coverage(args, manifest, root: Path, tick, progress, set_phase) -> dict:
     from nuplan.common.maps.nuplan_map.map_factory import get_maps_api
     from rollout_replay import bound_context
 
-    factory = Path(getfile(get_maps_api)).resolve()
+    factory = map_factory_source(get_maps_api)
     gate(factory == nuplan_root/"common/maps/nuplan_map/map_factory.py", "unexpected NuPlan map factory")
     runtime = {"trees_sha256": trees, "map_factory_sha256": file_sha(factory, tick),
                "python": platform.python_version(), "machine": platform.machine(), "os": platform.system(),
