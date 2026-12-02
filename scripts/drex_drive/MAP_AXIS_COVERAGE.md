@@ -90,6 +90,52 @@ git rev-parse HEAD
 
 При `coverage: complete` сохранить в разрешённом хранилище только итоговый JSON. При `incomplete` или истечении лимита сохранить первую ошибку и не выдавать неполную выборку за покрытие. МГУ270, scorer, обучение, holdout и перенос данных не входят в этот этап.
 
+## Диагностика на текущем снимке карты Astra
+
+Отдельный ID `drex-train651-map-axis-astra-snapshot-v1`, режим `snapshot-coverage`. В подтверждённых оператором метаданных 651 архивная сцена ссылается на `/workspace/dataset/maps`, `nuplan-maps-v1.0`. Индекс перечисляет четыре ожидаемые карты; версии совпадают с каталогами `map.gpkg`, контрольных сумм в индексе нет. `map-preflight` выдал `metadata_only` для семи файлов. Происхождение исторической поставки не установлено. Для одобренной локальной диагностики заморожены байты **текущего** снимка по манифесту `7aac89d1daefa47db7ed5c6dbf1f5fc567ce2267b352eee01f2ebc81373eea16`.
+
+Режим принимает только этот SHA‑256. Он сохраняет прежние проверки байтов карты, состава архива 651/32, исходного инвентаря, среды и SHA каждого доверенного TRAIN-кеша. В квитанции `historical_map_bytes_verified: false` и `route_admission_artifact: false`; `map_bytes_verified: true` означает только совпадение с зафиксированным снимком. Обычный `coverage` и ворота допуска к модельному инференсу не переопределены. Оцениваем геометрическое покрытие и причины отказов, не PDM, безопасность или перенос.
+
+### Запуск снимка
+
+**Bash на хосте Astra, после публикации и fast-forward штатного checkout.** Полный SHA опубликованного коммита берётся из локальной квитанции Git. Лимит примера — 1800 секунд wall time для одного CPU-процесса; подтвердить перед запуском. Только два уже сохранённых JSON копируются во временную папку существующего контейнера; исходные карты, кеши и манифесты остаются на месте. Итоговый JSON сохраняется в новой закрытой папке хоста, вне checkout.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  read -r -p 'Полный SHA опубликованного коммита: ' rev
+  [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || exit 2
+  c="${DREX_ASTRA_CONTAINER:-egorov_drivesuprim}"
+  ws=/auto/ws/drivesuprim_workspace
+  manifest="$ws/drex-map-manifest.p4nrQ9/map-manifest.draft.json"
+  inventory="$ws/drex-route-ac-inventory/inventory.json"
+  pin=7aac89d1daefa47db7ed5c6dbf1f5fc567ce2267b352eee01f2ebc81373eea16
+
+  printf '%s  %s\n' "$pin" "$manifest" \
+    1270ed1dcf088128f4d647cc9ebf5e23af868e2f3365b7a0f6a349dcba37a8c0 "$inventory" | sha256sum -c -
+  docker exec -w /workspace/DriveSuprim "$c" bash -ec '
+    [[ "$(git rev-parse HEAD)" == "$1" && -z "$(git status --porcelain -- scripts/drex_drive navsim)" ]] ||
+      { echo "STOP: checkout Astra не совпадает с опубликованной ревизией"; exit 2; }
+  ' _ "$rev"
+
+  tmp=$(docker exec "$c" mktemp -d /tmp/drex-map-snapshot.XXXXXX)
+  docker cp "$manifest" "$c:$tmp/map-manifest.json"
+  docker cp "$inventory" "$c:$tmp/inventory.json"
+  out=$(mktemp -d "$ws/drex-map-snapshot-report.XXXXXX")
+  printf 'Каталог результата: %s\n' "$out"
+  docker exec -w /workspace/DriveSuprim "$c" bash scripts/drex_drive/run_map_axis_coverage.sh \
+    snapshot-coverage 1800 --map-root /workspace/dataset/maps --map-version nuplan-maps-v1.0 \
+    --map-manifest "$tmp/map-manifest.json" --map-manifest-sha256 "$pin" \
+    --inventory "$tmp/inventory.json" --cache-root /workspace/exp_v2/drivemem_memory \
+    --revision "$rev" | tee "$out/report.json"
+)
+```
+
+Для завершённого аудита нужны `audit_id: drex-train651-map-axis-astra-snapshot-v1`, `status: complete`, `scenes: 651`, `drives: 32` и `outcomes`. При ошибке прислать первую строку `incomplete:` или код выхода; пустой/частичный отчёт не считать результатом. МГУ270 не нужен.
+
 ## Чекпойнт
 
 30 ноября 2026 г., локальный патч, не опубликован. `python -B -m unittest scripts.drex_drive.test_map_axis -v` — пять синтетических тестов после исправления проверки двух содержащих полос, выход `0`; Bash `-n` и `--help` — `0`. Синтаксис двух Bash-блоков и трёх модулей по грамматике Python 3.9 проверен (`0`). Тесты используют подставную карту и не проверяют API NuPlan или Shapely; Shapely отсутствует в проверенном локальном Python. На Astra карта, манифест и запуск не подтверждены. Следующий шаг — определить фактические пути/версию карты и подтвердить доверенный манифест до CPU-покрытия.
+
+2 декабря 2026 г., `snapshot-coverage`: шесть синтетических тестов (`python -B -m unittest scripts.drex_drive.test_map_axis -v`), `bash -n` для wrapper и Bash-блока снимка — выход `0`. На Astra ранее пройден только `map-preflight` обычного режима; фактическое покрытие и запуск нового режима не наблюдались. Следующий шаг оператора после публикации точного коммита — диагностический запуск описанного выше снимка.

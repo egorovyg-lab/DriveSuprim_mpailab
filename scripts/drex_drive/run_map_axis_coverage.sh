@@ -3,13 +3,13 @@
 set -euo pipefail
 if [[ $# == 1 && $1 == --help ]]; then
   printf '%s\n' \
-    "Usage: bash $0 {map-preflight|coverage} WALL_BUDGET_SECONDS --map-root ROOT --map-version VERSION" \
+    "Usage: bash $0 {map-preflight|coverage|snapshot-coverage} WALL_BUDGET_SECONDS --map-root ROOT --map-version VERSION" \
     '  --map-manifest JSON --map-manifest-sha256 SHA256' \
-    '  coverage additionally requires --inventory JSON --cache-root ROOT --revision PUBLISHED_SHA' \
+    '  Both coverage modes require --inventory JSON --cache-root ROOT --revision PUBLISHED_SHA' \
     '  Run inside the existing Astra container. See scripts/drex_drive/MAP_AXIS_COVERAGE.md.'
   exit 0
 fi
-[[ $# -ge 2 && ( $1 == map-preflight || $1 == coverage ) && $2 =~ ^[1-9][0-9]{0,6}$ ]] || {
+[[ $# -ge 2 && ( $1 == map-preflight || $1 == coverage || $1 == snapshot-coverage ) && $2 =~ ^[1-9][0-9]{0,6}$ ]] || {
   echo 'Invalid mode or wall budget; see --help.' >&2
   exit 2
 }

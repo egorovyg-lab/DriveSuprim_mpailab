@@ -26,6 +26,10 @@ from .map_axis import Edge, InitialEgo, XY, check_ego, derive_axis
 from .route_geometry import GeometryError, Pose, require
 
 AUDIT_ID = "drex-train651-map-axis-coverage-v1"
+SNAPSHOT_AUDIT_ID = "drex-train651-map-axis-astra-snapshot-v1"
+SNAPSHOT_MODE = "snapshot-coverage"
+SNAPSHOT_MANIFEST_SHA = "7aac89d1daefa47db7ed5c6dbf1f5fc567ce2267b352eee01f2ebc81373eea16"
+MODES = ("map-preflight", "coverage", SNAPSHOT_MODE)
 INVENTORY_SHA = "1270ed1dcf088128f4d647cc9ebf5e23af868e2f3365b7a0f6a349dcba37a8c0"
 ANCHOR = curve_coverage.ANCHOR
 REPO = Path("/workspace/DriveSuprim")
@@ -327,14 +331,23 @@ def run(args, started, cpu_started, progress, set_phase) -> dict:
 
     gate(args.budget_seconds > 0, "positive approved wall budget required")
     set_phase("map manifest / metadata")
+    gate(args.mode in MODES, "unknown audit mode")
+    snapshot = args.mode == SNAPSHOT_MODE
+    if snapshot:
+        gate(args.map_manifest_sha256 == SNAPSHOT_MANIFEST_SHA,
+             "snapshot diagnostic requires the preregistered Astra manifest SHA")
     root = abs_dir(args.map_root, "use a confirmed canonical absolute map root")
     gate(root not in (Path("/"), Path("/workspace"))
          and not any(root.is_relative_to(p) or p.is_relative_to(root) for p in (REPO, PACKAGE, SOURCE)),
          "map root must be isolated from checkout and archive inputs")
     manifest = pinned_json(args.map_manifest, args.map_manifest_sha256, "map manifest SHA/path mismatch")
     files = map_metadata(manifest, root, args.map_version, tick)
-    identity = {"audit_id": AUDIT_ID, "map_manifest_sha256": args.map_manifest_sha256,
+    identity = {"audit_id": SNAPSHOT_AUDIT_ID if snapshot else AUDIT_ID,
+                "map_manifest_sha256": args.map_manifest_sha256,
                 "map_version": args.map_version, "map_file_count": len(files), "wall_budget_s": args.budget_seconds}
+    if snapshot:
+        identity.update(map_evidence="current Astra static map snapshot",
+                        historical_map_bytes_verified=False, route_admission_artifact=False)
     if args.mode == "map-preflight":
         result = {"status": "metadata_only", "map_bytes_verified": False}
     else:
@@ -358,7 +371,7 @@ def run(args, started, cpu_started, progress, set_phase) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("map-preflight", "coverage"))
+    parser.add_argument("mode", choices=MODES)
     parser.add_argument("--budget-seconds", type=int, required=True)
     parser.add_argument("--map-root", type=Path, required=True)
     parser.add_argument("--map-version", required=True)

@@ -1,8 +1,11 @@
 """Synthetic checks; no NuPlan API, Shapely, archive, cache files or GPU."""
 
 from math import cos, sin
+from pathlib import Path
+from time import monotonic, process_time
 from types import SimpleNamespace as Obj
 from unittest import TestCase
+from unittest.mock import patch
 
 from . import map_axis_coverage as coverage
 from .map_axis import Edge, InitialEgo, derive_axis
@@ -36,6 +39,52 @@ EGO = InitialEgo(Pose(0., .25, .03), 5., -1., 3., 2.)
 
 
 class MapAxisTests(TestCase):
+    def test_snapshot_reuses_exact_byte_gates_but_has_separate_evidence(self):
+        root = Path("/synthetic/maps")
+        args = Obj(mode=coverage.SNAPSHOT_MODE, map_root=root, map_version="fixture",
+                   map_manifest=root / "manifest.json", map_manifest_sha256=coverage.SNAPSHOT_MANIFEST_SHA,
+                   inventory=Path("/synthetic/inventory.json"), cache_root=Path("/synthetic/caches"),
+                   revision="a" * 40, budget_seconds=5)
+
+        def run():
+            return coverage.run(args, monotonic(), process_time(), lambda _: None, lambda _: None)
+
+        map_file = root / "map.gpkg"
+        manifest = {"files": {"map.gpkg": "b" * 64}}
+        with patch.object(coverage, "abs_dir", return_value=root), \
+             patch.object(coverage, "pinned_json", return_value=manifest) as read, \
+             patch.object(coverage, "map_metadata", return_value={"map.gpkg": map_file}), \
+             patch.object(coverage, "file_sha", return_value="b" * 64) as fingerprint, \
+             patch.object(coverage, "coverage", return_value={"scenes": 651, "drives": 32}) as evaluate:
+            snapshot = run()
+            self.assertEqual(snapshot["audit_id"], coverage.SNAPSHOT_AUDIT_ID)
+            self.assertTrue(snapshot["map_bytes_verified"])
+            self.assertFalse(snapshot["historical_map_bytes_verified"])
+            self.assertFalse(snapshot["route_admission_artifact"])
+            self.assertEqual((snapshot["scenes"], snapshot["drives"]), (651, 32))
+            self.assertEqual(fingerprint.call_args_list[0].args[0], map_file)
+            evaluate.assert_called_once()
+
+            fingerprint.return_value = "c" * 64
+            with self.assertRaisesRegex(coverage.GateError, "map file bytes differ"):
+                run()
+            evaluate.assert_called_once()
+
+            args.map_manifest_sha256 = "d" * 64
+            read.reset_mock()
+            with self.assertRaisesRegex(coverage.GateError, "preregistered Astra manifest SHA"):
+                run()
+            read.assert_not_called()
+            evaluate.assert_called_once()
+
+            args.mode = "map-preflight"
+            self.assertEqual(run()["status"], "metadata_only")
+            args.mode = "coverage"
+            fingerprint.return_value = "b" * 64
+            regular = run()
+            self.assertEqual(regular["audit_id"], coverage.AUDIT_ID)
+            self.assertNotIn("map_evidence", regular)
+
     def test_map_only_chain_preserves_initial_pose_and_sweeps_footprint(self):
         patch = Patch()
         axis = derive_axis(EGO, patch)
