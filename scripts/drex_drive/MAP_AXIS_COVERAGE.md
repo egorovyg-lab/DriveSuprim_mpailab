@@ -273,6 +273,75 @@ Runner один раз проверяет весь архив и фиксиру�
 
 Успех — выход `0`, `audit_id: drex-train651-map-axis-astra-snapshot-v2-forecast55`, `status: complete`, `scenes: 651`, `drives: 32`. В stdout только агрегат `report.json`: `outcomes`, `geometry`, `eligible`, `rejected`, `rejection_reasons`, профиль/радиус, отпечатки кода, входов, архива, карты и среды, запрошенный лимит и измеренные wall/CPU. Числа поездок по причинам могут пересекаться. Результат в новой закрытой папке хоста `drex-map-forecast55-report.*`; контейнерная папка `/tmp/drex-map-forecast55.*` сохраняется. Копии `report.json`, `cohort.json`, `eligibility.json` сверяются по SHA‑256 с контейнером, а отчёт содержит хеши связанных квитанций. `cohort.json`, `eligibility.json` и логи (`runtime.*`, в том числе контейнерный `result/runtime.log`) остаются на Astra. При ненулевом выходе/лимите сохраняются имеющиеся частичные файлы и, если запуск дошёл до контейнерного процесса, `runtime.exit`; передавать только код выхода и первую санитизированную строку `incomplete:` или фазу, не содержимое логов. Не перезапускать автоматически.
 
+### Диагностика первых отказов проекции `forecast55`
+
+Источник — завершённая оператором попытка `drex-map-forecast55-report.Ll1Oev` (`c718efdcab65d4b61f83317c2cab5071320a6b0f`): 651 сцена / 32 поездки, 20 геометрических кандидатов / 13 поездок, 0 пригодных. Недостаточная длина оси среди кандидатов больше не зарегистрирована; первые отказы — `outside_projection_tube` (15 сцен / 11 поездок), `endpoint_projection` (5 сцен / 5 поездок). 163,979 с wall / 163,953 с CPU. Стадия была диагностикой архивного TRAIN, без модели или PDM.
+
+Новый ID `drex-train651-map-axis-astra-snapshot-v2-forecast55/projection-first-failure`. Проверяем **только 20 замороженных сцен**, без повторения отбора 651. Лаунчер сверяет записанные SHA‑256 `cohort.json` и `eligibility.json`, Python проверяет связь с исходной сводкой и инвентарём. SHA исходной сводки вычисляется на хосте для проверки копии; это не независимая аутентификация. Аудит сверяет карту, runtime, код прошлого прогона и все 20 привязок перед открытием кешей. Разрешено прочитать метаданные исходного архива для подтверждения членства; геометрия и начальные наблюдения извлекаются из кешей только этой когорты. Перестроенные узлы и причинный вход должны совпасть с прежними SHA. Пороги, профиль 70 м, порядок проверок и проекция не меняются.
+
+Делегируется оригинальный `route_ac.Scene`: отмечается первый отказ **в порядке обхода**, не обязательно самый ранний по времени среди всех объектов сцены. Диагностика различает `ego`/`object`, `center`/`corner`, тик (× 0,1 с), `initial`/`max_reach` для эго и `ordinary`/`braking` для объекта. `max_reach` — проверка габарита эго на предельной станции тика 55. Успех требует точного воспроизведения исходной причины на всех 20 сценах, иначе `incomplete`. Сводка не доказывает, что точка вне дороги или что произошло столкновение. Модель, scorer, GPU, свежие данные и изменение допуска не входят в этот этап.
+
+**Локальный Windows PowerShell, публикация оператором после scoped commit.** Введите точный полный SHA из локальной квитанции коммита задачи.
+
+```powershell
+& {
+    Set-Location -LiteralPath 'D:\DriveSuprim_mpailab' -ErrorAction Stop
+    $rev = Read-Host 'Полный SHA проверенного коммита диагностики проекций'
+    if ($rev -cnotmatch '^[0-9a-f]{40}$') { throw 'Нужен полный SHA' }
+    $branch = git branch --show-current
+    if ($LASTEXITCODE -ne 0 -or $branch -cne 'codex/drex-drive') { throw 'Другая ветка' }
+    $head = git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $head -cne $rev) { throw 'HEAD не совпадает с коммитом диагностики' }
+    $pending = @(git rev-list "origin/codex/drex-drive..$rev")
+    if ($LASTEXITCODE -ne 0 -or $pending.Count -ne 1 -or $pending[0] -cne $rev) { throw 'Неожиданный диапазон' }
+    $pattern = '^(https://github\.com/|git@github\.com:|ssh://(git@)?(github\.com|ssh\.github\.com:443)/)egorovyg-lab/DriveSuprim_mpailab(\.git)?$'
+    $fetch = @(git remote get-url --all origin)
+    if ($LASTEXITCODE -ne 0 -or $fetch.Count -ne 1 -or $fetch[0] -cnotmatch $pattern) { throw 'Неожиданный fetch URL' }
+    $push = @(git remote get-url --push --all origin)
+    if ($LASTEXITCODE -ne 0 -or $push.Count -ne 1 -or $push[0] -cnotmatch $pattern) { throw 'Неожиданный push URL' }
+    $base = git rev-parse origin/codex/drex-drive
+    if ($LASTEXITCODE -ne 0) { throw 'Не определена база публикации' }
+    $remote = @(git ls-remote --exit-code origin refs/heads/codex/drex-drive)
+    if ($LASTEXITCODE -ne 0 -or $remote.Count -ne 1 -or $remote[0] -cne "$base`trefs/heads/codex/drex-drive") { throw 'Ветка origin изменилась' }
+    git push origin "${rev}:refs/heads/codex/drex-drive"
+    if ($LASTEXITCODE -ne 0) { throw 'Push не выполнен; Astra не синхронизировать' }
+}
+```
+
+**Хост Astra, Bash: синхронизация после подтверждённого push, без вычислений.**
+
+```bash
+(
+  set -euo pipefail
+  read -r -p 'Полный опубликованный SHA диагностики: ' rev
+  [[ $rev =~ ^[0-9a-f]{40}$ ]] || exit 2
+  cd /auto/ws/drivesuprim_workspace/DriveSuprim
+  test "$(git branch --show-current)" = codex/drex-drive
+  dirty=$(git status --porcelain --untracked-files=all -- scripts/drex_drive navsim)
+  test -z "$dirty"
+  origin=$(git remote get-url --all origin)
+  [[ $origin =~ ^(https://github\.com/|git@github\.com:|ssh://(git@)?(github\.com|ssh\.github\.com:443)/)egorovyg-lab/DriveSuprim_mpailab(\.git)?$ ]]
+  git fetch origin refs/heads/codex/drex-drive
+  test "$(git rev-parse FETCH_HEAD)" = "$rev"
+  git merge --ff-only "$rev"
+  test "$(git rev-parse HEAD)" = "$rev"
+)
+```
+
+**Хост Astra, Bash: один CPU-запуск после синхронизации, лимит 600 с.** Лаунчер сам проверяет mount и checkout в `egorov_drivesuprim`, Python 3.9.23 и входы; Git он не меняет.
+
+```bash
+(
+  set -euo pipefail
+  read -r -p 'Полный синхронизированный SHA диагностики: ' rev
+  [[ $rev =~ ^[0-9a-f]{40}$ ]] || exit 2
+  cd /auto/ws/drivesuprim_workspace/DriveSuprim
+  bash scripts/drex_drive/run_map_axis_projection_diagnostic.sh "$rev" 600
+)
+```
+
+Успех — выход `0`, `status: complete`, `diagnosed: {scenes: 20, drives: 13}` и суммы `first_failures` 15/5 по исходным причинам. Отчёт вне Git: `drex-map-projection-report.*/report.json`. Из него оператор передаёт `status`, `diagnosed`, `first_failures`; в отчёте нет токенов, путей кешей, координат или ID объектов. Закрытые входные квитанции, сырые кеши и локальные логи остаются на Astra. При ошибке сохранить попытку, передать код выхода и первую санитизированную строку `incomplete:` или фазу из неполной квитанции, не перезапускать автоматически.
+
 ## Чекпойнт
 
 30 ноября 2026 г., локальный патч, не опубликован. `python -B -m unittest scripts.drex_drive.test_map_axis -v` — пять синтетических тестов после исправления проверки двух содержащих полос, выход `0`; Bash `-n` и `--help` — `0`. Синтаксис двух Bash-блоков и трёх модулей по грамматике Python 3.9 проверен (`0`). Тесты используют подставную карту и не проверяют API NuPlan или Shapely; Shapely отсутствует в проверенном локальном Python. На Astra карта, манифест и запуск не подтверждены. Следующий шаг — определить фактические пути/версию карты и подтвердить доверенный манифест до CPU-покрытия.
@@ -294,3 +363,9 @@ Runner один раз проверяет весь архив и фиксиру�
 Первое ревью интеграции — `FAIL` (`ses_dc84c13deffe7GDcY5S07HjZMX`, GPT-6.1 Terra / OpenAI): исключение `map_axis_coverage.py` из сравнения **текущих** байтов было принято за новую потерю ворота v1. Scoped status (выход `0`) показывает, что `map_axis_admission.py` не менялся. Из квитанций Astra: SHA этого общего модуля в снимке `cb6b9e8` начинается `5cbf3f3a`, а в завершённом `v1/admission` на `ecf8c4c` — `28ea160b`; сравнение текущего модуля с байтами того снимка несовместимо с уже действовавшим v1. SHA **входной квитанции** и остальные исходные сравнения остаются обязательными; совпадение агрегатов не доказывает старый состав по токенам. Открытый gate — точечная независимая перепроверка на фактической базе v1, без изменения программы до её вердикта.
 
 Точечная перепроверка того же проверяющего, видевшего собственный `FAIL`, — `PASS`: замечание отозвано, условие v1 не было ослаблено интеграцией. Основание для предыдущей версии — scoped diff и квитанции, сверенные владельцем, а не новый удалённый запуск рецензента. Программные артефакты после тестов не менялись. После scoped staging/diff и коммита следующий gate — ручная публикация точного SHA, проверка синхронизации, затем отдельно согласованный CPU-запуск по блокам выше. Ревью не подтверждает Astra; дальнейшая проверка гипотезы A/C не входила в задачу.
+
+`forecast55/projection-first-failure`: scoped Git-preflight — `0`, индекс пуст, ветка `codex/drex-drive`, нет ожидающих публикации коммитов. Исполнитель `ses_dc83efd64ffeluVliJ5go4dZdd` вернул `partial` по лимиту шагов: подтвердил точки интеграции, файлов не менял, обязательные тесты не запускал. После его остановки основной агент реализовал четыре назначенных файла. Windows PowerShell, корень проекта: `python -B -m unittest scripts.drex_drive.test_map_axis_projection_diagnostic scripts.drex_drive.test_map_axis_forecast_audit -v` — 14 синтетических тестов, 2,335 с, выход `0`; `bash -n scripts/drex_drive/run_map_axis_projection_diagnostic.sh` — выход `0`. Следующий gate — независимая проверка стабильных файлов, затем scoped commit. Astra не запускалась. Ворота по [`RESEARCH_WORKFLOW.md`, §§1–3, 6–9](../../docs/workflows/RESEARCH_WORKFLOW.md).
+
+Первое независимое ревью — `INCONCLUSIVE` (`ses_dc837bb61ffe4RuBT4F7S9CXIi`, GPT-6.1 Terra / OpenAI): программные ворота подтверждены, но рецензенту не хватало отпечатков из сводки оператора `Ll1Oev`. Владелец сверил `COHORT_SHA`, `ELIGIBILITY_SHA` и все пять `OBSERVED_CODE` со значениями в полученном `status: complete` для `c718efdcab65d4b61f83317c2cab5071320a6b0f`: совпадают. Хеши двух закрытых квитанций — `99d980a0e5ca00eafb4992d20a25fc3ef8d9e9b9608bef746e237fa8b42b6e43` и `55bccebc11785474589fc84765b976df91ecd6e882aa802133a2b7b29c60e4bf`; сами файлы не читались и не передавались. Программа не менялась. Открытый gate — точечная независимая сверка этих отпечатков с допустимым агрегатом.
+
+Точечная перепроверка того же проверяющего, видевшего собственный `INCONCLUSIVE`, — `PASS`: отпечатки в коде и лаунчере совпали с предоставленной сводкой оператора. Это локальная приёмка, не подтверждение нового запуска на Astra и не аутентификация исторических байтов карты. После scoped diff и коммита следующая стадия — ручной push точной ревизии, синхронизация, один ограниченный диагностический запуск по блокам выше.
