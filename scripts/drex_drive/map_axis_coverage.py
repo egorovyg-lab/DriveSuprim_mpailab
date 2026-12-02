@@ -6,6 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
+from enum import Enum
 from hashlib import sha256
 from importlib.metadata import version
 from importlib.util import find_spec
@@ -22,7 +23,7 @@ from time import monotonic, process_time
 from typing import Callable
 
 from . import curve_coverage
-from .map_axis import Edge, InitialEgo, XY, check_ego, derive_axis
+from .map_axis import Edge, InitialEgo, LaneAxis, XY, check_ego, derive_axis
 from .route_geometry import GeometryError, Pose, require
 
 AUDIT_ID = "drex-train651-map-axis-coverage-v1"
@@ -37,6 +38,11 @@ SOURCE = Path("/workspace/exp_v2/drex_rollout_audit/rollout_audit_pool64_v1")
 PACKAGE = Path("/workspace/exp_v2/drex_transfer/navsim_train_v1")
 PYTHON = Path("/opt/conda/envs/drivesuprim/bin/python")
 RADIUS = 60.
+FORECAST55_RADIUS = 70.
+
+
+class _SnapshotProfile(Enum):
+    FORECAST55 = "forecast55"
 
 
 class GateError(RuntimeError):
@@ -193,7 +199,7 @@ def verified_cache(entry, pin: str, cache_root: Path):
 class NuPlanPatch:
     """Fresh local static occupancy; no route-conditioned cache inputs."""
 
-    def __init__(self, api, origin: Pose):
+    def __init__(self, api, origin: Pose, *, radius: float = RADIUS):
         from nuplan.common.actor_state.state_representation import Point2D
         from nuplan.common.maps.maps_datatypes import SemanticMapLayer as Layer
         from nuplan.common.maps.nuplan_map.lane import NuPlanLane
@@ -204,7 +210,7 @@ class NuPlanPatch:
         self.types = NuPlanLane, NuPlanLaneConnector
         self.point = Point(origin.x, origin.y)
         layers = [Layer.LANE, Layer.LANE_CONNECTOR, Layer.INTERSECTION, Layer.ROADBLOCK]
-        found = api.get_proximal_map_objects(Point2D(origin.x, origin.y), RADIUS, layers)
+        found = api.get_proximal_map_objects(Point2D(origin.x, origin.y), radius, layers)
         gate(all(layer in found for layer in layers), "static map did not supply required layers")
 
         def polys(layer):
@@ -271,9 +277,20 @@ def map_factory_source(factory) -> Path:
     return Path(getfile(unwrap(factory))).resolve()
 
 
+def _static_axis(ego: InitialEgo, api, profile: _SnapshotProfile | None) -> LaneAxis:
+    check_ego(ego)
+    if profile is None:
+        return derive_axis(ego, NuPlanPatch(api, ego.origin))
+    gate(profile is _SnapshotProfile.FORECAST55, "unknown static geometry profile")
+    from .map_axis_forecast import derive_forecast_axis
+
+    return derive_forecast_axis(ego, NuPlanPatch(api, ego.origin, radius=FORECAST55_RADIUS))
+
+
 def coverage(args, manifest, root: Path, tick, progress, set_phase, *,
              on_candidate: Callable[[GeometryCandidate], None] | None = None,
-             expected_runtime: dict | None = None) -> dict:
+             expected_runtime: dict | None = None,
+             profile: _SnapshotProfile | None = None) -> dict:
     set_phase("runtime identity")
     gate(Path(sys.executable).resolve() == PYTHON.resolve() and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
          and Path.cwd() == REPO and Path(__file__).resolve().parent == REPO / "scripts/drex_drive",
@@ -335,8 +352,7 @@ def coverage(args, manifest, root: Path, tick, progress, set_phase, *,
         if name not in apis:
             apis[name] = get_maps_api(str(root), args.map_version, name)
         try:
-            check_ego(ego)
-            axis = derive_axis(ego, NuPlanPatch(apis[name], ego.origin))
+            axis = _static_axis(ego, apis[name], profile)
         except GeometryError as exc:
             return str(exc)
         if on_candidate is not None:
@@ -349,7 +365,8 @@ def coverage(args, manifest, root: Path, tick, progress, set_phase, *,
 
 def run(args, started, cpu_started, progress, set_phase, *,
         on_candidate: Callable[[GeometryCandidate], None] | None = None,
-        expected_runtime: dict | None = None) -> dict:
+        expected_runtime: dict | None = None,
+        profile: _SnapshotProfile | None = None) -> dict:
     def tick():
         gate(monotonic()-started < args.budget_seconds, "wall budget exceeded")
 
@@ -361,6 +378,12 @@ def run(args, started, cpu_started, progress, set_phase, *,
     if on_candidate is not None or expected_runtime is not None:
         gate(snapshot, "candidate callback and parity gate require snapshot mode")
         hooks = {"on_candidate": on_candidate, "expected_runtime": expected_runtime}
+    if profile is not None:
+        gate(profile is _SnapshotProfile.FORECAST55 and snapshot and on_candidate is not None
+             and expected_runtime is not None, "forecast55 profile requires pinned snapshot and candidate freeze hook")
+        from .map_axis_forecast import FORECAST_AXIS_ID
+
+        hooks["profile"] = profile
     if snapshot:
         gate(args.map_manifest_sha256 == SNAPSHOT_MANIFEST_SHA,
              "snapshot diagnostic requires the preregistered Astra manifest SHA")
@@ -373,6 +396,9 @@ def run(args, started, cpu_started, progress, set_phase, *,
     identity = {"audit_id": SNAPSHOT_AUDIT_ID if snapshot else AUDIT_ID,
                 "map_manifest_sha256": args.map_manifest_sha256,
                 "map_version": args.map_version, "map_file_count": len(files), "wall_budget_s": args.budget_seconds}
+    if profile is not None:
+        identity.update(audit_id=FORECAST_AXIS_ID, geometry_profile=profile.value,
+                        map_query_radius_m=FORECAST55_RADIUS)
     if snapshot:
         identity.update(map_evidence="current Astra static map snapshot",
                         historical_map_bytes_verified=False, route_admission_artifact=False)
