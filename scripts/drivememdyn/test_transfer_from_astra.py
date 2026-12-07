@@ -57,7 +57,8 @@ exec /usr/bin/tee "$@"
 """)
             for path in bindir.iterdir():
                 path.chmod(0o755)
-            env = dict(os.environ, TRACE=str(trace))
+            # Native Python is only a stub: keep rsync's anchored filter literal on Git Bash.
+            env = dict(os.environ, TRACE=str(trace), MSYS2_ARG_CONV_EXCL="--exclude=")
             env["PATH"] = str(bindir) + os.pathsep + os.environ["PATH"]
             env.pop("SOURCE_QUIESCENT", None)
             dest = base / "migration with spaces"
@@ -76,6 +77,17 @@ exec /usr/bin/tee "$@"
                 )
                 print(f"{name}: exit={result.returncode}\n{result.stdout}{result.stderr}", end="")
                 self.assertEqual(result.returncode, code)
+                if mode == "plan" and code == 0:
+                    self.assertEqual(result.stdout.count("--exclude=/drivemem_data/.downloads/"), 1)
+                    self.assertIn("working-set scope", result.stdout)
+                    self.assertIn("remain on Astra", result.stdout)
+                for args in calls():
+                    filters = [arg for arg in args if arg.startswith("--exclude")]
+                    self.assertEqual(
+                        filters,
+                        ["--exclude=/drivemem_data/.downloads/"] if "/exp_v2/" in args[-2] else [],
+                    )
+                    self.assertNotIn("--delete-excluded", args)
                 if (extra or {}).get("RSYNC_MANY"):
                     self.assertNotIn("entry-000", result.stdout)
                     self.assertNotIn("warning-000", result.stderr)
@@ -118,6 +130,13 @@ exec /usr/bin/tee "$@"
             run("resume", "copy")
             marker = dest / ".transfer-control/source.marker"
             original = marker.read_text()
+            self.assertIn("migration v2\n", original)
+            self.assertIn("scope=working-set\nexp_v2.exclude=/drivemem_data/.downloads/\n", original)
+            legacy = original.replace("migration v2\n", "migration v1\n").split("\nscope=working-set")[0] + "\n"
+            write_unix(marker, legacy)
+            self.assertEqual(run("legacy-full-copy-marker-refused", "copy", code=1), [])
+            write_unix(marker, original.replace("/drivemem_data/.downloads/", "/wrong-scope/"))
+            self.assertEqual(run("wrong-scope-marker-refused", "dry-run", code=1), [])
             marker.write_text("unrelated\n")
             run("wrong-marker", "copy", code=1)
             write_unix(marker, original)
@@ -152,6 +171,18 @@ exec /usr/bin/tee "$@"
             def remove_link():
                 subprocess.run([bash, "-c", 'rm -- "$1"', "fixture", unix_path(link)], check=True)
 
+            downloads = dest / "exp_v2/drivemem_data/.downloads"
+            downloads.mkdir(parents=True)
+            archive = downloads / "keep.tar"
+            archive.write_text("archive stays untouched")
+            result = subprocess.run(
+                [bash, "-c", 'ln -s -- /missing-archive-target "$1"', "fixture",
+                 unix_path(downloads / "broken-archive-link")],
+                env=dict(env, MSYS="winsymlinks"), capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0)
+            run("verify-skips-excluded-download-audit", "verify", extra=quiet)
+            self.assertEqual(archive.read_text(), "archive stays untouched")
             link_to("../exp_v2/weights")
             run("verify-internal-relative-link", "verify", extra=quiet)
             remove_link()

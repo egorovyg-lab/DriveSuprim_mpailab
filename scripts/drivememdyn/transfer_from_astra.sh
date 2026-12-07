@@ -30,10 +30,11 @@ esac
 
 source_host=egorov@93.180.62.99
 source_root=/auto/ws/diffusiondrive_workspace
+downloads_exclude=/drivemem_data/.downloads/
 control=$dest/.transfer-control
 marker=$control/source.marker
-expected=$(printf 'DriveMemDyn Astra migration v1\nssh=%s:27434\ndataset=%s/dataset/\nexp_v2=%s/exp_v2/\ndestination=%s' \
-    "$source_host" "$source_root" "$source_root" "$dest")
+expected=$(printf 'DriveMemDyn Astra migration v2\nssh=%s:27434\ndataset=%s/dataset/\nexp_v2=%s/exp_v2/\ndestination=%s\nscope=working-set\nexp_v2.exclude=%s' \
+    "$source_host" "$source_root" "$source_root" "$dest" "$downloads_exclude")
 for path in "$dest/dataset" "$dest/exp_v2" "$control" "$marker" "$control/logs" \
     "$control/partial-dataset" "$control/partial-exp_v2"; do
     [[ ! -L "$path" ]] || die "Destination root/control symlink: $path"
@@ -56,6 +57,9 @@ build_command() {
     cmd=(rsync -aHS --no-owner --no-group --protect-args
         --rsync-path=/usr/bin/rsync -e "ssh -p 27434"
         "--partial-dir=$control/partial-$root")
+    if [[ "$root" == exp_v2 ]]; then
+        cmd+=("--exclude=$downloads_exclude")
+    fi
     case "$mode" in
         copy) cmd+=(--info=progress2 --human-readable --stats) ;;
         plan|dry-run) cmd+=(--dry-run --itemize-changes "--out-format=CHANGE %i %n%L" --stats) ;;
@@ -64,7 +68,9 @@ build_command() {
     cmd+=(-- "$source_host:$source_root/$root/" "$dest/$root/")
 }
 print_command() { printf '%q ' "${cmd[@]}"; printf '\n'; }
-echo "Source: $source_host port 27434; BOTH complete roots: $source_root/{dataset,exp_v2}"
+echo "Source: $source_host port 27434; working-set scope: $source_root/{dataset,exp_v2}"
+echo "Full dataset; all exp_v2 except exp_v2$downloads_exclude"
+echo "Excluded download archives remain on Astra; NOT transferred, verified, or deleted by this script."
 echo "Destination: $dest (separate dataset/, exp_v2/, .transfer-control/)"
 echo "Quota is NOT established by shared free space; check user/project quotas before copy."
 if [[ "$mode" == plan ]]; then
@@ -118,7 +124,9 @@ for root in dataset exp_v2; do
 done
 if [[ "$mode" == verify ]]; then
     # Read only; never follow/rewrite links during transfer or the portability audit.
-    find "$dest/dataset" "$dest/exp_v2" -type l -print0 > "$run_dir/symlinks"
+    find "$dest/dataset" "$dest/exp_v2" \
+        -path "$dest/exp_v2${downloads_exclude%/}" -prune -o \
+        -type l -print0 > "$run_dir/symlinks"
     blockers=0
     while IFS= read -r -d '' link; do
         target=$(readlink -- "$link")
@@ -137,10 +145,10 @@ if [[ "$mode" == verify ]]; then
     done < "$run_dir/symlinks"
     (( differences == 0 )) || die "Verification found differences/extras; data unchanged. See $run_dir"
     (( blockers == 0 )) || die "Unresolved symlink portability blockers; not ready. See $run_dir"
-    echo "VERIFY PASS: checksum dry-run has no differences/extras and no link blockers."
+    echo "VERIFY PASS: working-set checksum dry-run has no differences/extras and no link blockers."
     echo "Valid only for the user-attested quiet source at this time; no snapshot or environment readiness claim."
 elif [[ "$mode" == copy ]]; then
-    echo "COPY commands succeeded for both roots; NOT verified/ready. Arrange a quiet source, then run verify."
+    echo "COPY working-set commands succeeded for both roots; NOT verified/ready. Arrange a quiet source, then run verify."
 else
     echo "DRY-RUN succeeded; no data copied. Review differences and quota before explicit copy."
 fi
