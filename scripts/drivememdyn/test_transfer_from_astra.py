@@ -61,6 +61,8 @@ exec /usr/bin/tee "$@"
             env = dict(os.environ, TRACE=str(trace), MSYS2_ARG_CONV_EXCL="--exclude=")
             env["PATH"] = str(bindir) + os.pathsep + os.environ["PATH"]
             env.pop("SOURCE_QUIESCENT", None)
+            env.pop("ASTRA_CONTROL_PATH", None)
+            env.pop("ASTRA_LOCK_TOKEN", None)
             dest = base / "migration with spaces"
 
             def calls():
@@ -128,6 +130,7 @@ exec /usr/bin/tee "$@"
                                   "-z", "--dry-run", "--checksum", "--copy-links"):
                     self.assertNotIn(forbidden, args)
             run("resume", "copy")
+            run("unowned-lock-token", "copy", extra={"ASTRA_LOCK_TOKEN": "not-the-owner"}, code=1)
             marker = dest / ".transfer-control/source.marker"
             original = marker.read_text()
             self.assertIn("migration v2\n", original)

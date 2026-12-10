@@ -54,8 +54,14 @@ fi
 
 build_command() {
     local root=$1
+    local transport="ssh -p 27434"
+    if [[ -n "${ASTRA_CONTROL_PATH:-}" ]]; then
+        [[ "$ASTRA_CONTROL_PATH" =~ ^/[a-zA-Z0-9_./-]+$ ]] || die "Unsafe ControlPath."
+        # A missing/racing master must not fall back to a new network connection.
+        transport+=" -S $ASTRA_CONTROL_PATH -o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false"
+    fi
     cmd=(rsync -aHS --no-owner --no-group --protect-args
-        --rsync-path=/usr/bin/rsync -e "ssh -p 27434"
+        --rsync-path=/usr/bin/rsync -e "$transport"
         "--partial-dir=$control/partial-$root")
     if [[ "$root" == exp_v2 ]]; then
         cmd+=("--exclude=$downloads_exclude")
@@ -87,14 +93,28 @@ if [[ ! -e "$dest" ]]; then
     printf '%s\n' "$expected" > "$marker"
 fi
 mkdir -p -- "$control/logs"
-mkdir -- "$control/lock" 2>/dev/null || die "Migration lock exists: $control/lock (inspect before removing a stale lock)."
-trap 'rmdir -- "$control/lock"' EXIT
+if [[ -n "${ASTRA_LOCK_TOKEN:-}" ]]; then
+    [[ "$mode" == copy && -n "${ASTRA_CONTROL_PATH:-}" && \
+        -f "$control/lock/token" && ! -L "$control/lock/token" ]] \
+        || die "Invalid detached lock handoff."
+    [[ "$(cat -- "$control/lock/token")" == "$ASTRA_LOCK_TOKEN" ]] || die "Detached lock owner mismatch."
+    # The detached worker owns and releases this lock after transport cleanup.
+else
+    mkdir -- "$control/lock" 2>/dev/null || die "Migration lock exists: $control/lock (inspect before removing a stale lock)."
+    trap 'rmdir -- "$control/lock"' EXIT
+fi
 run_dir=$(mktemp -d "$control/logs/$(date -u +%Y%m%dT%H%M%SZ).$mode.XXXXXX")
 echo "Logs: $run_dir"
 printf 'mode=%s\nSOURCE_QUIESCENT=%s\n%s\n' "$mode" "${SOURCE_QUIESCENT:-unset}" "$expected" > "$run_dir/context"
 differences=0
 for root in dataset exp_v2; do
     build_command "$root"
+    if [[ -n "${ASTRA_CONTROL_PATH:-}" ]]; then
+        if ! ssh -p 27434 -S "$ASTRA_CONTROL_PATH" -o BatchMode=yes -O check "$source_host"; then
+            echo "Missing private SSH master; refusing reconnect/prompt. Partial files retained." >&2
+            exit 255
+        fi
+    fi
     print_command | tee "$run_dir/$root.command"
     if [[ "$mode" == copy ]]; then
         # Overall live progress, no per-file names. pipefail also catches log-write failures.
