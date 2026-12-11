@@ -1,5 +1,67 @@
 # Перенос данных Astra → МГУ270
 
+## Актуальный сокращённый комплект — 11.12.2026
+
+По согласованию с пользователем полный перенос `exp_v2` прекращён. В `/scratch/pr0201/drivememdyn` сохранён скопированный `dataset`, но удалены только75122 regular `*.pcd` из `dataset/sensor_blobs/test`; камеры, логи и карты сохранены. Отдельно удалён `exp_v2/drex_transfer`. Исходники Astra не изменялись. Это ограничение для текущего camera-only DriveSuprim R34: неприменимость LiDAR к будущим моделям не утверждается.
+
+Точечно перенесены `exp_v2/model_ckpt/drivesuprim_r34.ckpt` (593591742 bytes) и `exp_v2/metric_cache/test/ori` (3770348605 bytes); наблюдён `exit_code=0`. SHA256 checkpoint совпал с ожидаемым `73db58e4ed4353f2238623f11c9ab409cf02470929a585a1b425266077d52a21`. Для cache подтверждены12146 файлов и точное покрытие metadata по опубликованному `scene_filter/navtest.yaml`: duplicates/missing/extra/missing_local_files =0. Это не checksum-проверка содержимого cache и не runtime smoke.
+
+Исходный metadata CSV **не переписывался**: пути начинаются `/workspace/exp_v2/metric_cache/test/ori/`. Для native runtime используется отдельная run-local metadata с отображением prefix на `/scratch/pr0201/drivememdyn/exp_v2/metric_cache/test/ori/`, без копирования cache и изменения оригинала. Loader читает сохранённые пути напрямую.
+
+Последняя наблюдённая квота после pool64: used946791572 KiB, soft965738496 KiB, запас18,07 ГиБ. Отдельный runtime прошёл CUDA matmul/NMS/attention, R34 inference и end-to-end pool64 на4GPU. Полный navtest ещё не выполнен. См. актуальную [точку возобновления](STATE.md); промежуточные записи ниже сохраняют историю, а не текущие блокеры.
+
+**Приведённые ниже команды полного scope — история прежнего плана. Не запускать старые `copy`/`transfer_detached.sh start`: они восстановят исключённые PCD и `drex_transfer`. Старый full-scope `verify` также не соответствует намеренно сокращённой копии.** Новая передача/сверка должна учитывать согласованный состав явно; старый marker v2 не переписывать задним числом.
+
+## Правила вычислительной работы на МГУ270
+
+- По уточнению пользователя 11.12.2026: несколько compute-узлов, на каждом два физических процессора и восемь A100; свободный узел выбирает планировщик. Не привязывать обычный запуск к `cn05` или другому имени. `--cpus-per-task` задаёт CPU-ресурсы задачи, а не число физических процессорных сокетов; наличие восьми GPU не требует запрашивать все восемь.
+- По сообщению пользователя, при уже выполняющемся задании `pr0201` следующее встаёт в очередь. Перед новой аллокацией проверить `squeue -u pr0201`; не плодить дубликаты и не останавливать существующие jobs автоматически. Точная реализация ограничения в QoS/account configuration не проверена.
+- Login `slurm-master01.sc.test`, пользователь `pr0201`, HOME `/scratch/pr0201`; вычисления выполнять через Slurm, partition `batch`. Для короткой диагностики `--immediate=60` намеренно ограничивает ожидание ресурсов: если выделение не удалось, это не результат проверки Python/модели. Для длительного запуска отдельно выбрать очередь и сохранение логов, не обещать сохранение foreground `srun` после закрытия терминала.
+- Наблюдён job334945 на `cn05.sc.test`: две выделенные A100-SXM4-80GB, driver580.178.04; torch видит обе GPU, но CUDA kernel ещё не проверен. Python в compute-выводе 3.12.3 против прежнего login 3.10.12; причина расхождения пока не установлена. Lightning/Hydra/timm/nuplan/Shapely не импортируются, R34 inference ещё не запускался.
+- Старый `/scratch/pr0201/drex_runtime/venv` не менять. Наличие Docker/Enroot CLI и `comnetx_latest.sqsh` не доказывает готовность NAVSIM runtime. Следующий шаг — уже выданная read-only проверка symlinks, `pyvenv.cfg` и Python prefixes на login/compute; затем выбор отдельного воспроизводимого окружения с учётом квоты.
+- Проверка symlinks завершена: login разрешает прежний venv Python в `/usr/bin/python3.10`, compute `cn01` — в `/usr/bin/python3.12`; pyvenv.cfg общего venv указывает Python3.12.3. Смена версий объяснена разными системными интерпретаторами за ссылкой. Dockerfile проекта использует Python3.9, torch2.0.1 cu118 и torchvision0.15.2; фактический runtime Astra ещё сверить. Не устанавливать зависимости DriveSuprim в старый Drex venv и не менять ссылки для исправления login.
+- Данные и код: `/scratch/pr0201/drivememdyn/{dataset,exp_v2}` и `/scratch/pr0201/.worktrees/DriveMemDyn-ad4509064398`. Metadata всё ещё содержит `/workspace/exp_v2/...`; перед smoke обеспечить разрешение этих путей. Полный R34 EPDMS-протокол использует две GPU на одном узле; диагностический запрос одной GPU не меняет этот протокол.
+- Фактический Astra runtime подтверждён: Python3.9.23, torch2.0.1+cu118, torchvision0.15.2+cu118, numpy1.23.4, Lightning2.2.1, Hydra1.2.0, timm1.0.30, nuplan-devkit1.2.0, Shapely2.0.7, mmcv-full1.7.2, mmdet2.28.2, mmengine0.10.7, xformers0.0.21; исходное conda-окружение allocated7221628/logical7037667 KiB. Предложен отдельный micromamba prefix `/scratch/pr0201/drivememdyn/runtime/envs/drivesuprim39` с собственным Python вместо старого системно-зависимого venv. Первый шаг — только bootstrap Python3.9.23, не установка всех зависимостей и не inference. Лог планируется в `runtime/bootstrap.log`; существующий runtime не перезаписывать, при ошибке сначала проверить лог. Контейнер оставить альтернативой при проблемах native libs; суммарный peak space установки ещё не измерен.
+- Bootstrap выполнен: job335454/cn01, micromamba2.10.0, отдельный Python3.9.23 подтверждён; лог `runtime/bootstrap.log`. Последняя quota used927564284 KiB, запас до soft около36,406 ГиБ. Следующий ещё не выполненный этап — сохранить версионный constraints Astra и установить core PyTorch/NumPy с CUDA matmul-проверкой; это не полный NAVSIM runtime. Constraints по `pip list --format=freeze` не переносит editable sources и не фиксирует их VCS revision.
+- Torch stage выполнен: job335631/cn01, `runtime/torch-install.dFAtJFw8.log`; numpy1.23.4, torch2.0.1+cu118, torchvision0.15.2+cu118, CUDA11.8 и реальный matmul на одной GPU подтверждены. Это ещё не R34/двух-GPU проверка.
+- Base stage принят по пользовательскому выводу: все перечисленные базовые импорты успешны, `pip check` без нарушений, BASE DEPS READY. Quota used939137368 KiB, запас до soft около25,37 ГиБ. Далее — wheels mmcv-full1.7.2/mmdet2.28.2/mmengine0.10.7/xformers0.0.21 и CUDA native-op checks; пока не выполнено. Затем отдельно nuplan с проверкой provenance Astra, metadata paths и R34 smoke. Полное окружение ещё не готово.
+
+### Текущий итог установки окружения
+
+- Python3.9.23, torch2.0.1+cu118/torchvision0.15.2+cu118, базовые зависимости с Astra constraints, mmcv-full1.7.2/mmdet2.28.2/mmengine0.10.7/xformers0.0.21 установлены в отдельный `runtime/envs/drivesuprim39`; CUDA matmul/NMS/attention и pip check прошли.
+- Nuplan1.2.0 установлен из Astra commit `ce3c323af01c0d7ec5672f7832ef53f9c679aab0`, provenance и core imports подтверждены.
+- Импорт DriveSuprimAgent и MetricCacheLoader успешен. `DCN v3 unsupported, ignored` относится к необязательному для выбранного resnet34 пути InternImage; точная причина исключения ещё не диагностировалась, собирать DCNv3 для R34 сейчас не требуется.
+- Массовые установки завершены. Не добавлять openmim/DCNv3/новый toolkit/контейнер без выявленного блокера. Далее пути и копия metadata, sample cache deserialization, создание модели/веса, feature/inference/scoring smoke и две GPU/DDP; новые пакеты только точечно при конкретной ошибке. Это пока не успешный R34 inference и не новый EPDMS.
+- Обновление12.12.2026: job349115/cn16, HEAD `ad45090643986e4f8832e4f3c24dffb828b5aaf1` — реальный single-scene R34 teacher inference успешен, checkpoint hash/cache deserialization/scene/features OK, finite trajectory(1,40,3). Лог `runtime/r34-smoke.WuWU2bPH.log`, trajectory `.log.trajectory.npy`. Scoring/DDP ещё не проверены, нового EPDMS нет. Последняя quota used946791312 KiB, запас до soft18,07ГиБ. Рекомендованный следующий gate — фиксированный малый end-to-end пул на2GPU с adjacent original frames; после его приёмки полный navtest.
+- Последующий pool64 принят по пользовательскому выводу:64/64 valid,52 adjacent pairs, mean_score0.893796718316376, `POOL64 ACCEPTED`/`POOL64 READY`. Артефакты `runtime/r34-pool64.iNsX2akg`, CSV `output/2026.12.11.21.22.07.csv`, SHA256 `f6ec27e78a5f3ead4a665842eae73221bd704fcc23672aed8d69e60e55f9981a`. Это инженерная проверка DDP4/model/scoring/CSV с `worker=sequential`, не улучшение относительно исторических83,0677 и не полный navtest. Ray не проверен.
+
+## Полный navtest на МГУ270: протокол запуска
+
+Цель — получить полный валидный CSV исторического R34 на12146 navtest сценах после успешного pool64, а не проверять новую архитектуру. Контрольная опора —83,0676746838 EPDMS; близость числа сама по себе не доказывает эквивалентность исполнения.
+
+- Сохраняются teacher, refinement1/3/256, FP32, batch1, seed42, human penalty filter и scorer weights5/5/2/2/2.
+- Вариант исполнения МГУ270: DDP4 на одном узле, CPU-scoring `worker=sequential` на rank0; исторический wrapper с guard2GPU не меняется. Ray не вводится.
+- План ресурсов: partition `batch`,1node/1task/4GPU/20CPU/128G/12h, без закрепления узла.12h — запрашиваемый лимит, не прогноз длительности; доступность128G/12h в правилах partition ещё не подтверждена.
+- Используется проверенный отдельный runtime, без установки пакетов. Оригинальные cache/metadata, dataset, Astra и старый Drex runtime не изменяются; predictions pickle отключён.
+- Перед вычислением нужны clean source revision, checkpoint hash/пустые missing/unexpected keys, точное raw metadata покрытие без duplicates, frozen manifest12146 и минимум10ГиБ до soft quota. Автоматической очистки нет.
+- Приёмка: ровно12146 уникальных ожидаемых valid tokens, finite score[0,1], одна согласованная average-строка, свидетельство4rank/device0..3, хотя бы одно доступное finite значение two-frame comfort[0,1] и согласованное среднее comfort. Отсутствие соседнего кадра допускает NaN comfort; независимое полное перечисление adjacent pairs этим launcher не выполняется.
+- Run-local metadata/manifest, параметры/Hydra config, окружение, hardware/job/revision, log, CSV SHA и acceptance сохраняются отдельно от checkout. Успешный submit не означает успешный benchmark; после задания нужны CSV-приёмка и exit status.
+
+Файлы launcher: `scripts/drivesuprim/evaluation/msu270_navtest.sbatch` и `msu270_navtest.py`; локальные stdlib synthetic checks — `test_msu270_navtest.py`. После публикации пользователь получает точный SHA и создаёт отдельный detached worktree от него; старый checkout не переключается. Submit — **только из корня нового clean worktree**, поскольку скрипт использует `SLURM_SUBMIT_DIR`, а не путь Slurm spool:
+
+```bash
+sbatch scripts/drivesuprim/evaluation/msu270_navtest.sbatch
+squeue -u pr0201
+```
+
+Перед submit проверить отсутствие дублирующего задания через `squeue -u pr0201`. После `Submitted batch job JOB_ID` терминал можно закрыть. Имя `interactive` здесь нужно механизму Lightning2.2.1, а не интерактивному терминалу. Лог Slurm: `/scratch/pr0201/drivememdyn/runtime/msu270-navtest-JOB_ID.log`; он появится при старте job. Первая строка `RUN_DIR=...` указывает уникальный каталог `runtime/r34-navtest-JOB_ID.XXXXXXXX`.
+
+В `RUN_DIR` сохраняются `revision.txt`, `git-status.txt`, `environment.txt`, `gpus.csv`, quota snapshots, `command.txt`, `tokens.txt`, `manifest.csv`, `metric-cache/metadata/local.csv`, `overrides.json`, `checkpoint-keys.json`, `provenance.json`, `rank-{0..3}.json`, `run.log`, `output/` с Hydra config/CSV, `summary.txt`, `acceptance.json`, `exit-code`. `flock` не допускает одновременного полного прогона этим launcher. При обычной ошибке пишется ненулевой exit-code; SIGKILL/сбой узла могут не дать выполнить trap, поэтому отсутствие exit-code не означает успех.
+
+Финальные маркеры успеха — **`FULL NAVTEST ACCEPTED`**, **`FULL NAVTEST READY`** и exit-code0. Для проверки планировщика после завершения: `sacct -j JOB_ID --format=JobID,State,ExitCode,Elapsed`. При ошибке прислать job ID и первый traceback/конец Slurm-лога; автоматически не повторять и не менять precision/scorer/refinement.
+
+Локально наблюдены Bash -n PASS и28/28 stdlib synthetic checks на WSL Python3.12 после приёмки Orchestrator (в том числе detached worktree, path/coverage safety, malformed results, rank evidence, quota/lock/exit-code и Python3.9 grammar). Это не серверная Slurm/GPU проверка и не фактический запуск на Python3.9; полный job ещё не отправлен.
+
 ## Подтверждённая структура
 
 Источник — вывод пользователя от 06.12.2026, не прямой доступ агента к серверам.
@@ -9,7 +71,7 @@
 | `/auto/ws/diffusiondrive_workspace/dataset` | `/workspace/dataset`, read-only mount | около 222 ГиБ | `/scratch/pr0201/drivememdyn/dataset` |
 | `/auto/ws/diffusiondrive_workspace/exp_v2` | `/workspace/exp_v2`, writable mount | около 131 ГиБ | `/scratch/pr0201/drivememdyn/exp_v2` |
 
-По последнему решению пользователя переносим **рабочий набор**: весь `dataset` и весь `exp_v2`, кроме строго `exp_v2/drivemem_data/.downloads/`. Кэш скачанных архивов остаётся на Astra. Не исключаем произвольно `*.tar`/`*.zip` из других каталогов и не меняем сохранённые результаты. Сохраняются карты, извлечённые изображения, логи сцен, checkpoints, metric caches, остальной `drivemem_data`, manifests, split records и прежние экспериментальные результаты. Это имеющиеся в этих корнях рабочие файлы, а не утверждение о наличии полного официального NAVSIM trainval: например, `dataset/traj_pdm_v2` в инвентаризации занимает лишь 4 КиБ.
+Исходный scope до сокращения 11.12: весь `dataset` и весь `exp_v2`, кроме строго `exp_v2/drivemem_data/.downloads/`. Кэш скачанных архивов остаётся на Astra. Не исключаем произвольно `*.tar`/`*.zip` из других каталогов и не меняем сохранённые результаты. Планировалось сохранить карты, извлечённые изображения, логи сцен, checkpoints, metric caches, остальной `drivemem_data`, manifests, split records и прежние экспериментальные результаты. Это имеющиеся в этих корнях рабочие файлы, а не утверждение о наличии полного официального NAVSIM trainval: например, `dataset/traj_pdm_v2` в инвентаризации занимает лишь 4 КиБ.
 
 Приблизительные 353 ГиБ получены из `du`; это не точный размер сетевой передачи и не гарантия достаточности квоты. На МГУ270 пользователь и `$HOME` — `pr0201`, `/scratch/pr0201`, login — `slurm-master01.sc.test`. По `df` на общей Lustre `/scratch` достаточно свободного места и inode, но пользовательская/групповая/проектная квота **не подтверждена**. Не считать свободное место всей файловой системы квотой пользователя.
 
