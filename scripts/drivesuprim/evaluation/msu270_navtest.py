@@ -216,7 +216,17 @@ def prepare(run, code):
     print("FULL NAVTEST FROZEN: %d scenes; CHECKPOINT KEYS OK" % SCENES, flush=True)
 
 
-def run_evaluation(run, code):
+def lightning_hydra_overrides(run, local_rank):
+    """Exact suffix appended by Lightning 2.2.1 _hydra_subprocess_cmd."""
+    require(local_rank in ("1", "2", "3"), "Invalid child LOCAL_RANK")
+    return [
+        'hydra.run.dir="%s"' % (run / "output"),
+        "hydra.job.name=train_ddp_process_" + local_rank,
+        "hydra.output_subdir=null",
+    ]
+
+
+def run_evaluation(run, code, hydra_overrides=()):
     check_frozen(run, code)
     import torch
     import torch.distributed as dist
@@ -224,7 +234,9 @@ def run_evaluation(run, code):
     from navsim.planning.script.run_pdm_score_one_stage_gpu_ssl import main
 
     pl.seed_everything(SEED, workers=True)
-    sys.argv[1:] = read_json(run / "overrides.json")
+    # Keep Lightning's validated per-child Hydra settings: in particular, children
+    # must not concurrently rewrite rank0's saved Hydra config.
+    sys.argv[1:] = read_json(run / "overrides.json") + list(hydra_overrides)
     main()
     require(dist.is_initialized() and dist.get_world_size() == 4, "Require DDP world_size=4")
     rank = dist.get_rank()
@@ -329,6 +341,9 @@ def main():
     elif args == ["run"] or ("LOCAL_RANK" in os.environ and args == overrides(run)):
         # PL re-execs this file with the Hydra argv set by run_evaluation().
         run_evaluation(run, code)
+    elif "LOCAL_RANK" in os.environ and args == overrides(run) + lightning_hydra_overrides(
+            run, os.environ["LOCAL_RANK"]):
+        run_evaluation(run, code, args[-3:])
     else:
         raise ValueError("Use prepare/run/verify via msu270_navtest.sbatch; no custom overrides")
 

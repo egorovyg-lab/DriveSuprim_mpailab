@@ -282,6 +282,27 @@ class FullResultTests(unittest.TestCase):
             with patch.object(sys, "argv", ["task.py", "max_scenes=64"]), self.assertRaises(ValueError):
                 task.main()
 
+    def test_exact_lightning221_hydra_reentry(self):
+        environment = dict(MSU270_NAVTEST_RUN=str(self.run), NAVSIM_DEVKIT_ROOT=str(self.code))
+        for rank in ("1", "2", "3"):
+            # Match the exact public 2.2.1 _hydra_subprocess_cmd output, not just
+            # the parent's argv (the old test missed these three appended args).
+            suffix = [
+                'hydra.run.dir="%s"' % (self.run.resolve() / "output"),
+                "hydra.job.name=train_ddp_process_" + rank,
+                "hydra.output_subdir=null",
+            ]
+            argv = ["task.py"] + task.overrides(self.run.resolve()) + suffix
+            with patch.dict(os.environ, dict(environment, LOCAL_RANK=rank)), patch.object(
+                    sys, "argv", argv), patch.object(task, "run_evaluation") as execute:
+                task.main()
+                execute.assert_called_once_with(self.run.resolve(), self.code.resolve(), suffix)
+                for bad in (suffix[:-1], suffix + ["trainer.params.devices=2"],
+                            [suffix[0], suffix[1], "hydra.output_subdir=other"]):
+                    with patch.object(sys, "argv", ["task.py"] + task.overrides(self.run.resolve()) + bad):
+                        with self.assertRaises(ValueError):
+                            task.main()
+
 
 class SourceTests(unittest.TestCase):
     def test_python39_grammar(self):
