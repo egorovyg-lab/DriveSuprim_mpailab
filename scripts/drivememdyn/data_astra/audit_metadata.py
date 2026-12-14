@@ -32,7 +32,7 @@ def duration_ok(t, start, end, seconds):
     return abs(t[end] - t[start] - seconds * 1_000_000) <= 100_000
 
 
-def inspect_log(path, tokens, seen):
+def inspect_log(path, tokens, seen, observer=None):
     with path.open("rb") as stream:
         frames = pickle.load(stream)
     if not isinstance(frames, list) or not frames:
@@ -104,6 +104,22 @@ def inspect_log(path, tokens, seen):
         else:
             counts["off_grid_intervals"] += 1
 
+    for i, seconds, future in windows(t, breaks, valid, poses):
+        counts[f"history_{seconds}s"] += 1
+        if future:
+            counts[f"plus4_{seconds}s"] += 1
+            if selected[i]:
+                counts[f"navtrain_plus4_{seconds}s"] += 1
+    row = {"counts": counts, "map_frames": maps,
+           "prefix": re.sub(r"_\d+_\d+$", "", path.stem),
+           "first_us": t[0], "last_us": t[-1]}
+    if observer is not None:
+        observer(path.stem, row, frames, t, breaks, valid, poses, selected)
+    return row
+
+
+def windows(t, breaks, valid, poses):
+    """Yield decision index, history seconds and pose availability, within one log."""
     run = 0
     for i, ok in enumerate(valid):
         if i and breaks[i] != breaks[i-1]:
@@ -115,17 +131,10 @@ def inspect_log(path, tokens, seen):
             start = i - 2 * seconds
             if run <= 2 * seconds or not duration_ok(t, start, i, seconds):
                 continue
-            counts[f"history_{seconds}s"] += 1
-            if future:
-                counts[f"plus4_{seconds}s"] += 1
-                if selected[i]:
-                    counts[f"navtrain_plus4_{seconds}s"] += 1
-    return {"counts": counts, "map_frames": maps,
-            "prefix": re.sub(r"_\d+_\d+$", "", path.stem),
-            "first_us": t[0], "last_us": t[-1]}
+            yield i, seconds, future
 
 
-def audit(root, raw):
+def audit(root, raw, observer=None):
     cfg = yaml.safe_load(raw)
     if [cfg[k] for k in ("num_history_frames", "num_future_frames", "frame_interval",
                          "has_route", "max_scenes")] != [4, 10, 1, True, None]:
@@ -139,9 +148,9 @@ def audit(root, raw):
     totals, maps = Counter(), Counter()
     for n, name in enumerate(names, 1):
         if n == 1 or n % 25 == 0 or n == len(names):
-            print(f"A2 {n}/{len(names)} {name}", file=sys.stderr, flush=True)
+            print(f"Metadata {n}/{len(names)} {name}", file=sys.stderr, flush=True)
         try:
-            row = inspect_log(files[name], tokens, seen)
+            row = inspect_log(files[name], tokens, seen, observer)
         except Exception as exc:
             raise RuntimeError(f"Cannot audit {name}") from exc
         logs[name] = row
