@@ -21,10 +21,10 @@ class TemporalMemoryTest(unittest.TestCase):
     def test_slide_and_snapshots(self):
         for i in range(65):
             self.push(i)
-            for seconds in (10, 15, 20):
+            for seconds in (5, 10, 15, 20):
                 self.assertEqual(self.memory.ready(seconds), i >= 2 * seconds)
         self.assertEqual(len(self.memory), 41)
-        for seconds in (10, 15, 20):
+        for seconds in (5, 10, 15, 20):
             ctx = self.memory.snapshot(seconds)
             indices = list(range(64 - 2 * seconds, 65))
             self.assertTrue(ctx.ready)
@@ -33,6 +33,27 @@ class TemporalMemoryTest(unittest.TestCase):
             self.assertEqual(ctx.ego_status[:, 4].tolist(), [i + 4 for i in indices])
         ctx.visual_features.zero_()
         self.assertEqual(self.memory.snapshot().visual_features[-1, 0, 0, 0], 64)
+
+    def test_five_second_buffer(self):
+        self.memory = TemporalMemoryBuffer(5, map_shape=(2, 2, 3))
+        for i in range(10):
+            self.push(i, timestamp=i * 510_000)
+        self.assertFalse(self.memory.ready())
+        self.assertEqual(len(self.memory.snapshot().timestamps), 10)
+        self.push(10, timestamp=5_100_000)
+        self.assertTrue(self.memory.snapshot().ready)
+        self.push(11, timestamp=5_610_001)
+        self.assertEqual(len(self.memory), 11)
+        self.assertEqual(self.memory.snapshot().timestamps[0], 510_000)
+        self.assertFalse(self.memory.ready())
+        with self.assertRaises(ValueError):
+            self.memory.snapshot(10)
+        self.push(14)
+        self.assertEqual(self.memory.snapshot().timestamps, (7_000_000,))
+        self.memory.reset()
+        self.assertFalse(self.memory.ready())
+        with self.assertRaises(RuntimeError):
+            self.memory.snapshot()
 
     def test_gaps_boundaries_and_reset(self):
         with self.assertRaises(RuntimeError):

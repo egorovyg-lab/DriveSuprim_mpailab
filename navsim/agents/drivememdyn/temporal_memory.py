@@ -26,9 +26,11 @@ class TemporalMemoryBuffer:
     to reconstruct history. Call reset() before replaying the same log.
     """
 
+    WINDOWS = (5, 10, 15, 20)
+
     def __init__(self, seconds: int = 20, *, map_shape=(512, 16, 64)):
-        if seconds not in (10, 15, 20):
-            raise ValueError("Expected a 10, 15 or 20 second buffer")
+        if seconds not in self.WINDOWS:
+            raise ValueError(f"Expected buffer seconds in {self.WINDOWS}")
         self.seconds = int(seconds)
         self.map_shape = tuple(map_shape)
         self._frames = deque(maxlen=2 * self.seconds + 1)
@@ -43,7 +45,7 @@ class TemporalMemoryBuffer:
 
     def _length(self, seconds):
         seconds = self.seconds if seconds is None else seconds
-        if seconds not in (10, 15, 20) or seconds > self.seconds:
+        if seconds not in self.WINDOWS or seconds > self.seconds:
             raise ValueError("Window must fit in the configured buffer")
         return 2 * int(seconds) + 1
 
