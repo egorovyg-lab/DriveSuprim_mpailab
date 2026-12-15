@@ -1,8 +1,9 @@
-"""Synthetic input gates only; no NAVSIM installation or real pickle needed."""
+"""Synthetic input, content and probe gates; no NAVSIM installation or real pickle needed."""
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as Record
 from unittest.mock import patch
 
 import cache_smoke as smoke
@@ -25,13 +26,27 @@ class Gates(unittest.TestCase):
         info = {"path": str(self.ref), "sha256": smoke.sha(b"old")}
         (self.root / "cache_index.json").write_text(json.dumps({smoke.TOKEN: info}))
 
-    def load(self):
+    def load(self, pin=None):
         split = json.dumps(self.manifest).encode()
         (self.root / "splits.json").write_bytes(split)
-        (self.root / "split_identity.json").write_text(json.dumps({"splits": "00b88133synthetic"}))
-        sha = smoke.sha
-        with patch.object(smoke, "sha", lambda b: "00b88133synthetic" if b == split else sha(b)):
+        digest = smoke.sha(split)
+        (self.root / "split_identity.json").write_text(json.dumps({"splits": digest}))
+        with patch.multiple(smoke, SPLIT_SHA=pin or digest, LOG_SHA=smoke.sha(b"log"), REF_SHA=smoke.sha(b"old")):
             return smoke.verified_inputs(self.root, self.log)
+
+    def test_pins_reject_matching_local_metadata(self):
+        digest = smoke.sha(json.dumps(self.manifest).encode())
+        with self.assertRaisesRegex(ValueError, "split"):
+            self.load(digest[:8] + "0"*56)
+        self.ref.write_bytes(b"other")
+        info = {"path": str(self.ref), "sha256": smoke.sha(b"other")}
+        (self.root / "cache_index.json").write_text(json.dumps({smoke.TOKEN: info}))
+        with self.assertRaisesRegex(ValueError, "reference"):
+            self.load()
+        self.log.write_bytes(b"other")
+        self.manifest["log_sha256"][smoke.LOG] = smoke.sha(b"other")
+        with self.assertRaisesRegex(ValueError, "source"):
+            self.load()
 
     def test_role_and_session_boundary(self):
         self.assertEqual(self.load()[1:3], (b"log", b"old"))
@@ -62,6 +77,60 @@ class Gates(unittest.TestCase):
         frames[0]["token"] = smoke.TOKEN
         with self.assertRaisesRegex(ValueError, "Token"):
             smoke.scene_window(frames, self.row)
+
+
+class Comparisons(unittest.TestCase):
+    def test_probe_rejects_nonfinite_deltas_and_broadcasting(self):
+        values = [0.] * 9
+        states = [[0., 0.], [1., 1.]]
+        baseline = (values, states)
+        self.assertEqual(smoke.compare_probe(baseline, baseline, "ok")["max_metric_delta"], 0)
+        for bad in (([float("nan")] + values[1:], states), (values, [[0., 0.], [1., float("inf")]]),
+                    ([2e-6] + values[1:], states), (values, [[0., 0.], [1., 1.001]]),
+                    (values, [[0., 0.]]), (values[:-1], states)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                smoke.compare_probe(baseline, bad, "bad")
+
+    def test_paired_plans(self):
+        plans = dict(smoke.plans())
+        self.assertEqual(len({tuple(plan) for plan in plans.values()}), 5)
+        self.assertTrue(all(len(p) == 40 and all(len(row) == 3 for row in p) for p in plans.values()))
+        settings = {"human_penalty_filter": True}
+        with patch.object(smoke, "probe", return_value=([0.] * 9, [[1.]])) as probe:
+            results = smoke.run_probes(b"new", b"old", None, settings)
+        self.assertEqual(len(results), 10)
+        self.assertEqual(probe.call_count, 20)
+        self.assertTrue(settings["human_penalty_filter"])
+        for i in range(0, 20, 2):
+            a, b = [call.args for call in probe.call_args_list[i:i+2]]
+            self.assertEqual((a[0], b[0]), (b"new", b"old"))
+            self.assertEqual(a[1:], b[1:])
+            self.assertEqual(a[2]["human_penalty_filter"], i < 10)
+
+    def test_tracks_ignore_order_not_changes(self):
+        def obj(token, x=1., vx=2.):
+            return Record(track_token=token, tracked_object_type="car", velocity=Record(x=vx, y=0.),
+                          center=Record(x=x, y=0., heading=0.), box=Record(length=4., width=2., height=1.))
+
+        def frame(*objects):
+            return [Record(tracked_objects=objects)]
+
+        actual = frame(obj("a"), obj("b"))
+        self.assertEqual(smoke.compare_frames(actual, frame(obj("b"), obj("a")), "tracks"), 2)
+        for changed in (frame(obj("a")), frame(obj("a"), obj("a")), frame(obj("a"), obj("c")),
+                        frame(obj("a", x=1.01), obj("b")), frame(obj("a", vx=3.), obj("b"))):
+            with self.assertRaises(ValueError):
+                smoke.compare_frames(actual, changed, "tracks")
+
+    def test_singleton_diagnostic_not_interpolator(self):
+        source = [{"a"} for _ in range(9)]
+        source[4].add("future")
+        observed = [{"a", "future"} for _ in range(41)]
+        report = smoke.singleton_report(source, observed)
+        self.assertEqual(report["future_singletons_at_zero"], 1)
+        self.assertEqual(report["singletons_at_every_step"], 1)
+        observed[0].remove("future")
+        self.assertEqual(smoke.singleton_report(source, observed)["future_singletons_at_zero"], 0)
 
 
 if __name__ == "__main__":
