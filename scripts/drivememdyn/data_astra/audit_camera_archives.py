@@ -1,6 +1,7 @@
 """A3. Inventory archived trainval images without extracting files or reading scores."""
 import gzip
 import hashlib
+import io
 import json
 import sys
 import tarfile
@@ -16,12 +17,43 @@ IDS = (13, 16, 62, 68, 71, 74, 87, 120, 122, 133, 142, 146, 158, 167, 174, 183, 
 BLOCK = 1024 * 1024
 
 
-def scan(paths):
+class DecodeAudit:
+    """A5.4: force pixel decoding, not just header parsing. Never save pixels."""
+    def __init__(self):
+        from PIL import Image, ImageFile, __version__
+
+        if ImageFile.LOAD_TRUNCATED_IMAGES:
+            raise RuntimeError("Truncated-image recovery must be disabled")
+        self.open_image = Image.open
+        self.version = __version__
+        self.decoded = Counter()
+        self.layouts = Counter()
+        self.failures = {}
+        self.inventory = hashlib.sha256()
+
+    def check(self, key, payload, digest):
+        self.inventory.update(json.dumps([key, digest.hex()]).encode() + b"\n")
+        try:
+            with self.open_image(io.BytesIO(payload), formats=("JPEG", "PNG")) as image:
+                image.load()
+                layout = f"{image.format}/{image.mode}/{image.width}x{image.height}"
+                self.layouts[layout] += 1
+                if image.mode != "RGB":
+                    self.failures[key] = "Review non-RGB layout: " + layout
+                    return
+        except (OSError, ValueError, SyntaxError) as exc:
+            self.failures[key] = f"{type(exc).__name__}: {exc}"[:240]
+            return
+        self.decoded[key.split("/")[1]] += 1
+
+
+def scan(paths, decoder=None):
     """Keep (size, SHA256) by relative path. Ambiguous paths never count as cameras."""
     images, archives = {}, {}
     conflicts = set()
     for n, path in enumerate(paths, 1):
-        print(f"A3 {n}/{len(paths)} {path.name}", file=sys.stderr, flush=True)
+        stage = "A5.4" if decoder else "A3"
+        print(f"{stage} {n}/{len(paths)} {path.name}", file=sys.stderr, flush=True)
         info = path.stat()
         counts, cameras = Counter(), Counter()
         with gzip.open(path, "rb") as stream:
@@ -44,8 +76,17 @@ def scan(paths):
                     key = "/".join(parts[-3:])
                     digest = hashlib.sha256()
                     with tar.extractfile(member) as src:
-                        for chunk in iter(lambda: src.read(BLOCK), b""):
-                            digest.update(chunk)
+                        if decoder:
+                            if member.size > 32 * BLOCK:
+                                raise ValueError(f"Oversize image: {key}")
+                            payload = src.read()
+                            if len(payload) != member.size:
+                                raise ValueError(f"Short image read: {key}")
+                            digest.update(payload)
+                            decoder.check(key, payload, digest.digest())
+                        else:
+                            for chunk in iter(lambda: src.read(BLOCK), b""):
+                                digest.update(chunk)
                     value = member.size, digest.digest()
                     counts["required_members"] += 1
                     counts["required_bytes"] += member.size
@@ -151,12 +192,13 @@ class Coverage:
         }
 
 
-def run():
+def run(decode=False):
     root = a2.ROOT.parents[1] / ".downloads/drivemem_camera"
     paths = [root / f"openscene_sensor_trainval_camera_{i}.tgz" for i in IDS]
     if set(paths) != set(root.glob("openscene_sensor_trainval_camera_*.tgz")):
         raise ValueError("Archive inventory differs from the 17 expected files; inspect before running")
-    images, archives, conflicts = scan(paths)
+    decoder = DecodeAudit() if decode else None
+    images, archives, conflicts = scan(paths, decoder)
     coverage = Coverage(images)
     metadata = a2.audit(a2.ROOT, sys.stdin.buffer.read(), coverage)
     base = metadata["summary"]
@@ -174,9 +216,22 @@ def run():
     report = {"schema": "astra-archives-v1", "navtrain_sha256": metadata["navtrain_sha256"],
               "archives": archives, "conflicts": conflicts, "metadata_summary": base,
               "summary": summary, "map_command": coverage.cells, "logs": coverage.logs}
+    if decoder:
+        # A3 records archive stats and coverage, not per-image digests.
+        a3_sha = hashlib.sha256(json.dumps(report, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        summary = dict(A3_sha256=a3_sha, pillow=decoder.version, decoded=decoder.decoded,
+                       total_decoded=sum(decoder.decoded.values()), layouts=decoder.layouts,
+                       failed=len(decoder.failures), inventory_sha256=decoder.inventory.hexdigest(),
+                       matched_paths=summary["matched_paths"], triples=summary["triples"])
+        summary["passed"] = (a3_sha == "71a49a8883ad0d8088e9eaf73e63b86f1d64ecca85f57a982107628064d6603d"
+                             and not decoder.failures and summary["total_decoded"] == len(images) == 146820
+                             and summary["matched_paths"] == 137871 and summary["triples"] == 45957)
+        report = {"schema": "astra-decode-v1", "summary": summary, "failures": decoder.failures}
     json.dump(report, sys.stdout, sort_keys=True, allow_nan=False)
     print(json.dumps(summary, indent=2, sort_keys=True), file=sys.stderr)
+    if decoder and not summary["passed"]:
+        raise SystemExit("A5.4 failed: inspect partial report, image failures and A3 identity")
 
 
 if __name__ == "__main__":
-    run()
+    run(decode=sys.argv[-1] == "--decode")

@@ -19,6 +19,23 @@ def archive(path, entries):
 
 
 class CoverageTest(unittest.TestCase):
+    def test_decode_pixels_and_reject_truncation(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "images.tgz"
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64)).save(buf, "JPEG")
+            jpeg = buf.getvalue()
+            entries = [("log/CAM_L0/a.jpg", jpeg), ("log/CAM_R0/b.jpg", jpeg[:-12]),
+                       ("log/CAM_F0/c.jpg", b"not an image"), ("log/CAM_B0/x.jpg", b"ignored")]
+            archive(path, entries)
+            audit = a3.DecodeAudit()
+            self.assertEqual(a3.scan([path], audit), a3.scan([path]))
+            self.assertEqual(audit.decoded, {"CAM_L0": 1})
+            self.assertEqual(set(audit.failures), {"log/CAM_R0/b.jpg", "log/CAM_F0/c.jpg"})
+            self.assertEqual(audit.layouts, {"JPEG/RGB/64x64": 1})
+
     def test_union_history_only_and_conflict(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
