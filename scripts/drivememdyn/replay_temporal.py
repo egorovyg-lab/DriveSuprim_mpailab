@@ -13,9 +13,6 @@ import numpy as np
 import torch
 from PIL import Image
 
-from navsim.agents.drivememdyn.temporal_memory import TemporalMemoryBuffer
-
-
 # Frozen from the 2026-12-13 input audit: raw frames, gaps, queries, ready 10/15/20s.
 LOGS = [
     ("2021.05.25.14.16.10_veh-35_00083_00485", (804, 0, 79, 79, 79, 79)),
@@ -73,6 +70,9 @@ def load_teacher(common, path, device):
 
 @torch.no_grad()
 def replay(teacher, transform, frames, sensors, tokens, log, device):
+    # A8 reuses observation/load_teacher in a checkout without the replay buffer.
+    from navsim.agents.drivememdyn.temporal_memory import TemporalMemoryBuffer
+
     memory = TemporalMemoryBuffer()
     ready = [0, 0, 0]
     queries = gaps = 0
