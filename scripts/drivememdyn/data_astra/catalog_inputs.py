@@ -1,5 +1,6 @@
 """Host-side A7 input checks. Never pass historical manifests to the model."""
 import json
+import re
 from pathlib import Path
 
 from audit_groups import NAVTEST, ROOT, check, prefix, read
@@ -39,6 +40,15 @@ def authorized_points(roles, audit, stride):
 def load_inputs():
     """Verify pinned reports and all transitive A6 paths before starting Docker."""
     home, hashes = Path.home(), {}
+    historical_hashes = {}
+
+    def historical_pins(obj):
+        pins = obj.get("log_sha256", {})
+        check(isinstance(pins, dict), "Unexpected historical log hash format")
+        for log, digest in pins.items():
+            check(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
+                  "Invalid historical log hash")
+            historical_hashes.setdefault(log, set()).add(digest)
 
     def report(name, digest):
         return json.loads(read(home / name, hashes, digest), object_pairs_hook=unique)
@@ -61,8 +71,23 @@ def load_inputs():
             path = Path(name)
             check(path == NAVTEST or ROOT.resolve() in path.resolve(strict=True).parents,
                   f"Unexpected A6 path: {name}")
-            read(path, hashes, digest)
+            raw = read(path, hashes, digest)
+            if path.suffix == ".json":
+                historical_pins(json.loads(raw, object_pairs_hook=unique))
     config = read(NAVTEST.with_name("navtrain.yaml"), hashes, archives["navtrain_sha256"])
+    nav_raw = read(NAVTEST, hashes).decode("utf-8")
+    names, tokens = nav_raw.split("\nlog_names:\n")[1].split("\ntokens:\n")
+
+    def literals(text):
+        lines = [line for line in text.splitlines() if line.strip()]
+        check(all(re.fullmatch("  - '[^']+'", line) for line in lines), "Unexpected NAVTEST syntax")
+        return {line[5:-1] for line in lines}
+
+    nav_prefixes, nav_tokens = {prefix(n) for n in literals(names)}, literals(tokens)
+    check(len(nav_prefixes) == 44 and len(nav_tokens) == 12146, "Changed NAVTEST coverage")
     points, donors = authorized_points(roles, audit, stride)
-    return dict(hashes=hashes, metadata=metadata, archives=archives, navtrain=config,
-                groups=roles["groups"], points=points, donors=donors)
+    return dict(hashes=hashes, metadata=metadata, archives=archives, navtrain=config.decode("utf-8"),
+                groups=roles["groups"], points=points, donors=sorted(donors),
+                inventory_sha256=INVENTORY_SHA,
+                historical_log_hashes={k: sorted(v) for k, v in sorted(historical_hashes.items())},
+                navtest=dict(prefixes=sorted(nav_prefixes), tokens=sorted(nav_tokens)))
