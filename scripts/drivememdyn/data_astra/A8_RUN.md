@@ -44,6 +44,7 @@ RUN_DIR не предусмотрены. Скрипт не начинает/ос
 
 ## Фазы и контроль
 
+0. `check`: до извлечения фото проверить NVML, изоляцию CUDA и SHA256 FP32-массивов student/teacher из checkpoint на CPU. `check.json` фиксирует обе суммы. Эталон абсолютных ID — teacher, не исходный `.npy` (совпадает со student). Сверять SHA256 teacher после загрузки и на каждом выходе, без допуска.
 1. CPU `prepare`: только `bank_history → bank_frames → bank_cameras`. Последовательное
    чтение нужных архивов; SHA/размер JPEG, декодирование RGB 1080×1920, отказ на
    нулевых/константных изображениях. Пишутся только нужные фотографии в новый RUN_DIR.
@@ -74,7 +75,7 @@ RUN_DIR не предусмотрены. Скрипт не начинает/ос
 Launcher печатает RUN_DIR, начало/завершение фаз и их время. Детали:
 
 - `request.json`, `code/`: выбранная проекция, все pins и точные копии исполняемых модулей;
-- `prepare.log`, `infer.log`, `score.log`: прогресс/traceback;
+- `check.log`, `prepare.log`, `infer.log`, `score.log`: прогресс/traceback;
 - `*_runtime.json`: Python, пакеты, импортированные пути/SHA и время;
 - `*_host_gpu_gate.json`, `infer_container_gpu_gate.json`, `inference.json`;
 - `photos.json`, `exports/*.json`, `exports.json` (сохраняются до offline);

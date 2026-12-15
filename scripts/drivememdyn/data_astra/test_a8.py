@@ -315,6 +315,13 @@ class InferencePipeline(unittest.TestCase):
             (root / "traj_final").mkdir()
             vocab_array = np.arange(8192, dtype=np.float32)[:, None, None] * np.ones((1, 40, 3), dtype=np.float32)
             np.save(root / "traj_final/test_8192_kmeans.npy", vocab_array)
+            student = torch.tensor(vocab_array)
+            vocab_array[7, 0, 0] += 0.0005
+            pin = sha(vocab_array.tobytes())
+            stack.enter_context(patch.object(runtime, "TEACHER_SHA", pin))
+            stack.enter_context(patch.object(runtime, "STUDENT_SHA", sha(student.numpy().tobytes())))
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                runtime.vocab_digest(student, pin)
             out = root / "run"
             out.mkdir()
             episodes = [projection(t, n) for n, t in enumerate(sorted(contract.TOKENS), 1)]
@@ -347,6 +354,7 @@ class InferencePipeline(unittest.TestCase):
                     super().__init__()
                     self._config = cfg
                     self.vocab = torch.nn.Parameter(torch.tensor(vocab_array), requires_grad=False)
+                    self._trajectory_head = types.SimpleNamespace(vocab=self.vocab)
                     self.eval()
 
                 def forward(self, features):
@@ -384,7 +392,14 @@ class InferencePipeline(unittest.TestCase):
                 stack.enter_context(patch.object(torch.cuda, method, return_value=value))
             # There are deliberately no raw source logs or offline caches in this fixture.
             stack.enter_context(redirect_stdout(io.StringIO()))
+            state = {runtime.TEACHER_KEY: teacher.vocab,
+                     runtime.TEACHER_KEY.replace(".teacher.", ".student."): student}
+            with patch.object(torch, "load", return_value={"state_dict": state}), \
+                    patch.object(torch.cuda, "is_available", return_value=True):
+                runtime.check(out, request)
+            self.assertEqual(contract.read_json(out / "check.json")["teacher_sha256"], pin)
             runtime.infer(out, request)
+            self.assertEqual(contract.read_json(out / "inference.json")["vocabulary_sha256"], pin)
             self.assertEqual(calls, [11, 1]*4)
             self.assertEqual(set(contract.read_json(out / "exports.json")), contract.TOKENS)
             for token in contract.TOKENS:
@@ -468,7 +483,7 @@ class HostEntry(unittest.TestCase):
                 def transport(command, **kwargs):
                     phase = command[-2]
                     phases.append(phase)
-                    self.assertIn("CUDA_VISIBLE_DEVICES="+("GPU-1234" if phase == "infer" else ""), command)
+                    self.assertIn("CUDA_VISIBLE_DEVICES="+("GPU-1234" if phase in ("check", "infer") else ""), command)
                     self.assertIn("egorov_drivesuprim", command)
                     out = next(root.glob("dataastra-a8.*"))
                     if fail and phase == "infer":
@@ -518,12 +533,12 @@ class HostEntry(unittest.TestCase):
                     out = next(root.glob("dataastra-a8.*"))
                     self.assertTrue((out / "execution.json.partial").exists())
                     self.assertFalse((out / "verified.json").exists())
-                    self.assertEqual(phases, ["prepare", "infer"])
+                    self.assertEqual(phases, ["check", "prepare", "infer"])
                 else:
                     host.main()
                     out = next(root.glob("dataastra-a8.*"))
                     self.assertEqual(contract.read_json(out / "verified.json")["unique_links"], 1024)
-                    self.assertEqual(phases, ["prepare", "infer", "score"])
+                    self.assertEqual(phases, ["check", "prepare", "infer", "score"])
 
 
 if __name__ == "__main__":

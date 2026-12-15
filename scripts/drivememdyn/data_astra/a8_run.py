@@ -154,7 +154,7 @@ def main():
         (out / "tmp").mkdir()
         (out / "private_cache").mkdir()
         request_sha = pre.digest(out / "request.json")
-        for phase in ("prepare", "infer", "score"):
+        for phase in ("check", "prepare", "infer", "score"):
             require(output(["docker", "container", "inspect", "--format", "{{.Image}}", CONTAINER])
                     == image, "Container changed between phases")
             require(output(instance_command) == instance, "Container restarted/replaced between phases")
@@ -164,7 +164,7 @@ def main():
             if phase in ("infer", "score"):
                 observation = gpu(request["gpu"]["uuid"])
                 save(out / (phase + "_host_gpu_gate.json"), observation)
-            visible = request["gpu"]["uuid"] if phase == "infer" else ""
+            visible = request["gpu"]["uuid"] if phase in ("check", "infer") else ""
             command = common + ["-e", "CUDA_VISIBLE_DEVICES=" + visible, CONTAINER, PYTHON,
                                 "-Bu", str(dest / "code/a8_runtime.py"), str(dest), phase, request_sha]
             execution["commands"].append(command)

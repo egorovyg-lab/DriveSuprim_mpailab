@@ -24,6 +24,9 @@ from catalog_tables import canonical, require, sha
 ROOT = Path("/workspace/DriveSuprim")
 EXP = Path("/workspace/exp_v2")
 MAPS = Path("/workspace/dataset/maps")
+TEACHER_KEY = "agent.model.teacher.model._trajectory_head.vocab"
+TEACHER_SHA = "18a101fb60587aa7de811c71e4652f4009e3ddd4a9323148e505c744cfc5f78e"
+STUDENT_SHA = "f47c6383650c752be003f091510cbf8558deeebff08cb05a9c7f41e5679ddf77"
 
 
 def digest(path):
@@ -71,7 +74,7 @@ def guard(out, phase, request_sha):
             and {e["point"]["token"] for e in request["episodes"]} == TOKENS,
             "Unexpected episode selection")
     require(os.environ.get("CUDA_VISIBLE_DEVICES") ==
-            (request["gpu"]["uuid"] if phase == "infer" else ""), "Wrong GPU visibility")
+            (request["gpu"]["uuid"] if phase in ("check", "infer") else ""), "Wrong GPU visibility")
     for name, pin in request["code_hashes"].items():
         require(digest(out / "code" / name) == pin, "Code transport changed: " + name)
     for name in request["environment"]["expected"]:
@@ -197,6 +200,27 @@ def gpu_gate(request):
     return gpu_identity(devices, processes, request["gpu"]["uuid"])
 
 
+def vocab_digest(tensor, expected):
+    import torch
+    require(tensor.shape == (8192, 40, 3) and tensor.dtype == torch.float32,
+            "Expected FP32 vocabulary [8192,40,3]")
+    actual = sha(tensor.detach().cpu().numpy().tobytes(order="C"))
+    require(actual == expected, f"Vocabulary SHA256 mismatch: {actual} expected {expected}")
+    return actual
+
+
+def check(out, request):
+    # Separate process: release checkpoint RAM and CUDA state before archive reads.
+    gate = gpu_gate(request)
+    import torch
+    require(torch.cuda.is_available() and torch.cuda.device_count() == 1, "CUDA unavailable or not isolated")
+    state = torch.load(EXP / "model_ckpt/drivesuprim_r34.ckpt", map_location="cpu")["state_dict"]
+    save(out / "check.json", dict(gpu=gate, teacher_key=TEACHER_KEY,
+                                  teacher_sha256=vocab_digest(state[TEACHER_KEY], TEACHER_SHA),
+                                  student_sha256=vocab_digest(state[TEACHER_KEY.replace(".teacher.", ".student.")],
+                                                              STUDENT_SHA)))
+
+
 def infer(out, request):
     import cv2
     import numpy as np
@@ -234,6 +258,7 @@ def infer(out, request):
             "Teacher configuration changed")
     require(all(not m.training for m in teacher.modules())
             and all(p.dtype == torch.float32 for p in teacher.parameters()), "Expected eval FP32 teacher")
+    vocab_digest(teacher._trajectory_head.vocab, TEACHER_SHA)
     photos = read_json(out / "photos.json")
     require(photos == {p: r["sha256"] for p, r in request["cameras"].items()}, "Photo manifest changed")
     for path, pin in photos.items():
@@ -271,10 +296,8 @@ def infer(out, request):
                     "Teacher input parity failed")
             prediction = teacher(dict(camera_feature=[image], status_feature=[status]))
             require(torch.equal(reference, prediction["final_traj"]), "Teacher list/final_traj parity failed")
-            vocab = torch.tensor(np.load(ROOT / "traj_final/test_8192_kmeans.npy"),
-                                 dtype=torch.float32, device=device)
-            require(vocab.shape == (8192, 40, 3)
-                    and torch.equal(vocab, prediction["trajectory_vocab"]), "Loaded vocabulary mismatch")
+            # The external npy initializes the model, not the loaded teacher's ID table.
+            vocab_digest(prediction["trajectory_vocab"], TEACHER_SHA)
             pool = error_bank.export_candidates(
                 prediction, token=token, use_imi=config.refinement.use_imi_learning_in_refinement)
             pool.update(final_traj=prediction["final_traj"][0].tolist(),
@@ -284,13 +307,14 @@ def infer(out, request):
             manifests[token] = save(out / "exports" / (token + ".json"), pool)
             torch.cuda.synchronize(device)
             timings.append(dict(token=token, elapsed_s=time.monotonic()-tick))
-            del prediction, reference, pairs, image_list, status_list, image, status, vocab
+            del prediction, reference, pairs, image_list, status_list, image, status
     save(out / "inference.json", dict(seed=42, dtype="float32", batch_size=1, gpu=request["gpu"],
                                      use_imi=bool(config.refinement.use_imi_learning_in_refinement),
                                      export_candidates=getattr(config.inference, "export_candidates", False),
                                      overrides=dict(training=False, only_ori_input=True,
                                                     checkpoint_path=str(EXP / "model_ckpt/drivesuprim_r34.ckpt")),
                                      teacher_path="agent.model.teacher.model",
+                                     vocabulary_key=TEACHER_KEY, vocabulary_sha256=TEACHER_SHA,
                                      input_convention="images oldest-to-current, statuses current-to-oldest",
                                      opencv_version=cv2.__version__,
                                      timings=timings, peak_allocated_bytes=torch.cuda.max_memory_allocated(device)))
@@ -417,13 +441,14 @@ def score(out, request):
 
 
 def main():
-    require(len(sys.argv) == 4 and sys.argv[2] in ("prepare", "infer", "score"), "Invalid phase")
+    phases = {"check": check, "prepare": prepare, "infer": infer, "score": score}
+    require(len(sys.argv) == 4 and sys.argv[2] in phases, "Invalid phase")
     out, phase = Path(sys.argv[1]), sys.argv[2]
     tick = time.monotonic()
     request, packages = guard(out, phase, sys.argv[3])
     sys.path.insert(1, str(ROOT))
     try:
-        {"prepare": prepare, "infer": infer, "score": score}[phase](out, request)
+        phases[phase](out, request)
         guard(out, phase, sys.argv[3])
         imports = loaded_sources(request)
         import resource
