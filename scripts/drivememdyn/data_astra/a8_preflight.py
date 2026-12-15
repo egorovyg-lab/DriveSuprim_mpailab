@@ -20,6 +20,15 @@ VOCAB = "traj_final/test_8192_kmeans.npy"
 WEIGHTS = "73db58e4ed4353f2238623f11c9ab409cf02470929a585a1b425266077d52a21"
 A7 = "d37516b69cfa4dbe26d606107a38d36bf731df657633d4450609e4fa20a85a2b"
 CONTENT = "c2992e3fd2f3d599da15cf29f2879fa78e573865851ea54de9641b8cdbbf67f7"
+SELECTION = "4a03655e958bde4456683bf19233674892c8750685b7c29541d777093250c0df"
+# Exact paired Astra diagnostic patch: optional metadata writes after final_traj.
+# No per-file exceptions. Inference must keep inference.export_candidates disabled.
+R34_FILES = ("navsim/agents/drivesuprim/drivesuprim_config.py",
+             "navsim/agents/drivesuprim/drivesuprim_model.py")
+REFERENCE = ("cf3585774ce104bbda849fcbb432cc56f431351dc6cf30cfcd1c700398b19609",
+             "1ac942cce6366071710af498b0faab882e24bb5ecabe13a435cc8ea0411bee98")
+DIAGNOSTIC = ("c877a12749bc3cf21d9706edf4f2e9c9295bbb1ca04c07f3b6c3a0ed72be849f",
+              "55a85debf942c79d403579066ae5ab9587a2cb658d938a0640a4e890209dc288")
 CITIES = {"us-ma-boston": 214, "sg-one-north": 219, "us-nv-las-vegas-strip": 657,
           "us-pa-pittsburgh-hazelwood": 90}
 
@@ -65,6 +74,14 @@ def select(inputs, offline):
                 query_authorized=False, pool=pool, rejected=rejected, pilot=pilot)
 
 
+def source_profile(expected, actual):
+    check(tuple(expected[k] for k in R34_FILES) == REFERENCE, "R34 reference changed")
+    pair = tuple(actual.get(k) for k in R34_FILES)
+    if pair == DIAGNOSTIC:
+        return "astra_diagnostic_export_off", dict(zip(R34_FILES, DIAGNOSTIC))
+    return ("reference" if pair == REFERENCE else "unrecognized"), dict(zip(R34_FILES, REFERENCE))
+
+
 def probe(request):
     from importlib import metadata
     versions = {}
@@ -85,6 +102,8 @@ def probe(request):
             files[city] = maps[0]
     actual = {name: digest(path) if path.is_file() else None for name, path in files.items()}
     expected = dict(request["expected"], checkpoint=WEIGHTS, **request["logs"])
+    profile, pins = source_profile(expected, actual)
+    expected.update(pins)
     issues = [name for name, pin in expected.items() if actual.get(name) != pin]
     issues.extend(k for k in (*CITIES, "map_manifest") if not actual.get(k))
     for key, path in (("NAVSIM_DEVKIT_ROOT", ROOT), ("NUPLAN_MAPS_ROOT", MAPS)):
@@ -100,6 +119,7 @@ def probe(request):
                 stat["size"], stat["mtime_ns"]):
             issues.append(name)
     return dict(python=platform.python_version(), packages=versions, hashes=actual,
+                r34_source_profile=profile, required_export_candidates=False,
                 maps={k: str(files.get(k, "")) for k in CITIES}, issues=sorted(issues),
                 exp_free_bytes=shutil.disk_usage(EXP).free,
                 gpu_devices=sorted(p.name for p in Path("/dev").glob("nvidia[0-9]*")))
@@ -126,6 +146,8 @@ def main():
     check(hashlib.sha256(raw).hexdigest() == manifest["tables"]["offline_checks"]["sha256"],
           "Offline checks changed")
     selection = select(inputs, [json.loads(line, object_pairs_hook=unique) for line in raw.splitlines()])
+    check(hashlib.sha256(canonical(selection) + b"\n").hexdigest() == SELECTION,
+          "Frozen A8 selection changed")
     logs = {p["log"]: report["log_sha256"][p["log"] + ".pkl"] for p in selection["pilot"]}
     # Same 15 NAVSIM dependencies as the pinned A5.3 launcher, plus R34 and vocabulary.
     launcher = (SOURCE / "run_cache_smoke.sh").read_text(encoding="utf-8")
