@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
-# One offline scene, paired diagnostic probes. No user-supplied overrides.
+# Default A5.3b, or bounded A5.3c timing. No token, split or path overrides.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/../../.."
-[[ $# == 0 && "$(hostname -s)" == astra && "$(id -un)" == egorov ]] || { echo "Expected egorov@astra, no arguments" >&2; exit 1; }
+[[ "$(hostname -s)" == astra && "$(id -un)" == egorov ]] || { echo "Expected egorov@astra" >&2; exit 1; }
+if [[ $# == 0 ]]; then
+  mode=smoke
+  prefix=dataastra-a53b
+elif [[ $# == 1 && "$1" == --timing ]]; then
+  mode=timing
+  prefix=dataastra-a53c
+else
+  echo "Expected no arguments or --timing" >&2
+  exit 1
+fi
 branch=$(git branch --show-current) || exit 1
 status=$(git status --porcelain) || exit 1
 [[ "$branch" == DriveMemDyn-DataAstra && -z "$status" ]] || { echo "Expected clean DataAstra checkout" >&2; exit 1; }
 base=/auto/ws/diffusiondrive_workspace/exp_v2
-out=$(mktemp -d "$base/dataastra-a53b.XXXXXXXX")
+out=$(mktemp -d "$base/$prefix.XXXXXXXX")
 echo "RUN_DIR=$out"
 git rev-parse HEAD | tee "$out/revision"
 docker container inspect --format '{{.Image}}' egorov_drivesuprim | tee "$out/image_id"
@@ -35,8 +45,15 @@ sha256sum "${files[@]}" > "$out/sources.sha256"
 dest="/workspace/exp_v2/${out##*/}"
 run=(docker exec -i -u "$(id -u):$(stat -c %g "$out")" -w /workspace/DriveSuprim -e "HOME=$dest" -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e CUDA_VISIBLE_DEVICES= -e PYTHONHASHSEED=0 egorov_drivesuprim)
 "${run[@]}" sha256sum -c - < "$out/sources.sha256"
-"${run[@]}" /opt/conda/envs/drivesuprim/bin/python -Bu - "$dest" < "$script" 2>&1 | tee "$out/run.log"
+"${run[@]}" /opt/conda/envs/drivesuprim/bin/python -Bu - "$dest" "$mode" < "$script" 2>&1 | tee "$out/run.log"
 test -s "$out/environment.json"
+if [[ "$mode" == timing ]]; then
+  test -s "$out/selection.json"
+  test -s "$out/timings.jsonl"
+  test -s "$out/timing_summary.json"
+  echo "A5.3c MEMORY TIMING PASS (offline only)"
+  exit 0
+fi
 test -s "$out/probes.json"
 test -s "$out/verified.json"
 echo "A5.3b ONE MEMORY CACHE PASS (offline content + 10 probe pairs only)"

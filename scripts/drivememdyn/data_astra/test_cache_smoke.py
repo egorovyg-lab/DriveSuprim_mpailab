@@ -79,6 +79,37 @@ class Gates(unittest.TestCase):
             smoke.scene_window(frames, self.row)
 
 
+class Timing(unittest.TestCase):
+    def setUp(self):
+        sessions = [f"2021.07.09.16.12.19_veh-{i}" for i in range(10)]
+        rows = [dict(session_id=sid, log_name=sid+"_01234_01456", role="memory",
+                     token=f"{i:016x}", map_name="A" if i < 9 else "B")
+                for i, sid in enumerate(sessions)]
+        rows.append(dict(rows[0], token="ffffffffffffffff"))
+        rows.append(dict(rows[0], session_id="other", log_name="other_0_1", role="test",
+                         token="eeeeeeeeeeeeeeee"))
+        self.manifest = dict(records=rows, allocation={"memory": sessions, "test": ["other"]})
+
+    def test_bounded_selection(self):
+        rows = smoke.timing_rows(self.manifest)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(len({r["session_id"] for r in rows}), 8)
+        self.assertEqual([r["map_name"] for r in rows[:2]], ["A", "B"])
+        self.assertTrue(all(r["role"] == "memory" for r in rows))
+        self.manifest["records"].reverse()
+        self.assertEqual(smoke.timing_rows(self.manifest), rows)
+
+    def test_mixed_and_duplicate_rejected(self):
+        rows = self.manifest["records"]
+        rows[-2]["role"] = "test"
+        with self.assertRaisesRegex(ValueError, "Mixed"):
+            smoke.timing_rows(self.manifest)
+        rows[-2]["role"] = "memory"
+        rows[-1]["token"] = rows[0]["token"]
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            smoke.timing_rows(self.manifest)
+
+
 class Comparisons(unittest.TestCase):
     def test_probe_rejects_nonfinite_deltas_and_broadcasting(self):
         values = [0.] * 9

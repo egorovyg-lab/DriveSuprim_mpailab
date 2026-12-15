@@ -1,4 +1,4 @@
-"""Offline only: rebuild ONE trusted pilot memory cache. No model, retrieval or test inputs."""
+"""Offline only: single pilot comparison or bounded memory timing. No inference."""
 import hashlib
 import math
 from collections import Counter
@@ -6,6 +6,8 @@ import json
 import lzma
 import os
 import pickle
+import re
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -37,13 +39,17 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verified_inputs(pilot, log_path):
-    # Do not deserialize anything until its authorized identity and SHA have been checked.
+def pilot_manifest(pilot):
     splits = (pilot / "splits.json").read_bytes()
     digest = sha(splits)
     identity = json.loads((pilot / "split_identity.json").read_bytes())
     check(digest == identity["splits"] == SPLIT_SHA, "Unexpected pilot split")
-    manifest = json.loads(splits)
+    return json.loads(splits)
+
+
+def verified_inputs(pilot, log_path):
+    # Do not deserialize anything until its authorized identity and SHA have been checked.
+    manifest = pilot_manifest(pilot)
     rows = [r for r in manifest["records"] if r["token"] == TOKEN]
     check(len(rows) == 1, "Missing or ambiguous pilot token")
     row = rows[0]
@@ -62,14 +68,17 @@ def verified_inputs(pilot, log_path):
           "Unexpected reference path")
     old = path.read_bytes()
     check(sha(old) == info["sha256"] == REF_SHA, "Changed reference cache")
-    return row, raw, old, digest, path
+    return row, raw, old, SPLIT_SHA, path
 
 
-def scene_window(frames, row):
-    check([i for i, f in enumerate(frames) if f["token"] == TOKEN] == [INDEX], "Token/index mismatch")
-    window = frames[INDEX-3:INDEX+11]
+def scene_window(frames, row, expected_index=INDEX):
+    indices = [i for i, f in enumerate(frames) if f["token"] == row["token"]]
+    check(len(indices) == 1 and (expected_index is None or indices[0] == expected_index), "Token/index mismatch")
+    index = indices[0]
+    check(index >= 3, "Incomplete history")
+    window = frames[index-3:index+11]
     check(len(window) == 14 and len(window[3]["roadblock_ids"]) > 0, "Invalid 4+10 scene")
-    check(all(f["log_name"] == LOG and f["map_location"] == row["map_name"] for f in window),
+    check(all(f["log_name"] == row["log_name"] and f["map_location"] == row["map_name"] for f in window),
           "Mixed log or map")
     times = [int(f["timestamp"]) for f in window]
     check(times[3] == int(row["timestamp_us"]), "Timestamp mismatch")
@@ -83,7 +92,7 @@ def validate(cache, row):
     from navsim.planning.metric_caching.metric_cache import MetricCache
 
     check(isinstance(cache, MetricCache) and cache.scene_type == SceneFrameType.ORIGINAL, "Wrong scene type")
-    check(cache.log_name == LOG and Path(cache.file_path).parent.name == TOKEN, "Wrong cache identity")
+    check(cache.log_name == row["log_name"] and Path(cache.file_path).parent.name == row["token"], "Wrong cache identity")
     check(cache.timepoint.time_us == int(row["timestamp_us"]) == cache.ego_state.time_point.time_us,
           "Wrong cache time")
     params = cache.map_parameters
@@ -245,26 +254,135 @@ def run_probes(data, old, sampling, settings):
     return results
 
 
-def main(out):
+def timing_rows(manifest):
+    """Round-robin maps, one deterministic point per historical memory session."""
+    records = manifest["records"]
+    tokens = Counter(r["token"] for r in records)
+    sessions = {}
+    for row in sorted(records, key=lambda r: r["token"]):
+        if row["role"] != "memory":
+            continue
+        sid, log, token = row["session_id"], row["log_name"], row["token"]
+        check(re.fullmatch(r"[0-9.]+_veh-[0-9]+_[0-9]+_[0-9]+", log) and log.rsplit("_", 2)[0] == sid,
+              "Unexpected pilot session/log")
+        check(re.fullmatch(r"[0-9a-f]{16}", token) and tokens[token] == 1, "Invalid or duplicate pilot token")
+        roles = {role for role, ids in manifest["allocation"].items() if sid in ids}
+        check(roles == {"memory"}, "Ambiguous timing session")
+        sessions.setdefault(sid, row)
+    for r in records:
+        if r["session_id"] in sessions or r["log_name"].rsplit("_", 2)[0] in sessions:
+            check(r["role"] == "memory", "Mixed timing session roles")
+    groups = {}
+    for row in sessions.values():
+        groups.setdefault(row["map_name"], []).append(row)
+    selected = []
+    while len(selected) < min(8, len(sessions)):
+        for name in sorted(groups):
+            if groups[name] and len(selected) < 8:
+                selected.append(groups[name].pop(0))
+    check(len(selected) >= 2, "Need at least two memory sessions")
+    return selected
+
+
+def build_one(out, sampling, row, raw, expected_index):
+    import numpy as np
+    from navsim.common.dataclasses import Scene, SensorConfig
+    from navsim.planning.metric_caching.metric_cache_processor import MetricCacheProcessor
+    from navsim.planning.scenario_builder.navsim_scenario import NavSimScenario
+
+    window = scene_window(pickle.loads(raw), row, expected_index)
+    build_start = time.perf_counter()
+    scene = Scene.from_scene_dict_list(window, None, 4, 10, SensorConfig.build_no_sensors())
+    scenario = NavSimScenario(scene, map_root=str(MAPS), map_version=VERSION)
+    check(scenario.token == row["token"] and scenario.log_name == row["log_name"], "Wrong scenario")
+    dest = out / "offline_only"
+    processor = MetricCacheProcessor(str(dest), False, sampling)
+    proc_start = time.perf_counter()
+    cache = processor.compute_metric_cache(scenario)
+    computed = time.perf_counter()
+    validate(cache, row)
+    path = dest / row["log_name"] / "unknown" / row["token"] / "metric_cache.pkl"
+    check(cache.file_path == path, "Unexpected output path")
+    path.parent.mkdir(parents=True, exist_ok=False)
+    with path.open("xb") as stream:
+        stream.write(lzma.compress(pickle.dumps(cache, protocol=pickle.HIGHEST_PROTOCOL), preset=0))
+    written = time.perf_counter()
+    data = path.read_bytes()
+    new = pickle.loads(lzma.decompress(data))
+    validate(new, row)
+    check(np.array_equal(cache.human_trajectory.poses, new.human_trajectory.poses), "Roundtrip changed poses")
+    return scenario, new, data, computed-proc_start, written-build_start
+
+
+def run_timing(out, sampling, manifest, start):
+    import resource
+
+    rows = timing_rows(manifest)
+    with (out / "selection.json").open("x") as stream:
+        json.dump(dict(split_sha256=SPLIT_SHA, rows=rows), stream, indent=2)
+    results = []
+    seen = set()
+    with (out / "timings.jsonl").open("x") as stream:
+        for row in rows:
+            log, name = row["log_name"], row["map_name"]
+            print("MEMORY TIMING", len(results)+1, "/", len(rows), name, row["token"], flush=True)
+            before = time.perf_counter()
+            raw = (ROOT / "drivemem_data/navsim_logs/trainval" / (log + ".pkl")).read_bytes()
+            digest = sha(raw)
+            check(digest == manifest["log_sha256"][log], "Changed timing source pickle")
+            scenario, new, data, processor_s, scene_s = build_one(out, sampling, row, raw, None)
+            elapsed = time.perf_counter() - before
+            item = dict(token=row["token"], session_id=row["session_id"], log=log, log_sha256=digest,
+                        map_name=name, first_map_in_process=name not in seen,
+                        current_objects=len(new.current_tracked_objects[0].tracked_objects.tracked_objects),
+                        cache_bytes=len(data), cache_sha256=sha(data), processor_seconds=processor_s,
+                        scene_to_disk_seconds=scene_s, log_to_roundtrip_seconds=elapsed)
+            print(json.dumps(item, allow_nan=False), file=stream, flush=True)
+            print("objects=%d scene_to_disk=%.3fs roundtrip_with_log=%.3fs" %
+                  (item["current_objects"], scene_s, elapsed), flush=True)
+            seen.add(name)
+            results.append(item)
+            del scenario, new, data, raw
+
+    def summary(items):
+        result = {}
+        for field in ("processor_seconds", "scene_to_disk_seconds", "log_to_roundtrip_seconds", "cache_bytes"):
+            values = [item[field] for item in items]
+            result[field] = dict(min=min(values), median=statistics.median(values), max=max(values))
+        return result
+
+    result = dict(scope="timing_only_not_bank_admission", split_sha256=SPLIT_SHA, sessions=len(results),
+                  maps=Counter(r["map_name"] for r in results), measurements=summary(results),
+                  total_seconds=time.perf_counter()-start,
+                  peak_process_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
+    for first, key in ((True, "first_map_use"), (False, "repeat_map_use")):
+        values = [r["scene_to_disk_seconds"] for r in results if r["first_map_in_process"] == first]
+        result[key] = dict(n=len(values), median_seconds=statistics.median(values) if values else None)
+    report = json.dumps(result, indent=2, allow_nan=False)
+    with (out / "timing_summary.json").open("x") as stream:
+        stream.write(report)
+    print(report)
+
+
+def main(out, mode):
     import resource
     from importlib import metadata
 
     start = time.perf_counter()
-    check(out.parent == ROOT and out.name.startswith("dataastra-a53b.") and out.resolve() == out,
+    check(mode in ("smoke", "timing"), "Unknown run mode")
+    prefix = "dataastra-a53c." if mode == "timing" else "dataastra-a53b."
+    check(out.parent == ROOT and out.name.startswith(prefix) and out.resolve() == out,
           "Expected a new isolated output directory")
     check(out.stat().st_uid == os.getuid() and out.stat().st_mode & 0o077 == 0, "Unsafe output permissions")
     check(os.environ["NUPLAN_MAPS_ROOT"] == str(MAPS), "Unexpected map root")
     check(not (out / "offline_only").exists(), "Do not reuse output")
-    row, raw, old, split_sha, reference_path = verified_inputs(
-        PILOT, ROOT / "drivemem_data/navsim_logs/trainval" / (LOG + ".pkl"))
-    print("PILOT MEMORY INPUTS VERIFIED", LOG, TOKEN, flush=True)
 
     import numpy as np
     import yaml
     import navsim
-    from navsim.common.dataclasses import Scene, SensorConfig
-    from navsim.planning.metric_caching.metric_cache_processor import MetricCacheProcessor
-    from navsim.planning.scenario_builder.navsim_scenario import NavSimScenario
+    # Load runtime dependencies before the first timed scene, as in A5.3b.
+    import navsim.planning.metric_caching.metric_cache_processor
+    import navsim.planning.scenario_builder.navsim_scenario
     from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 
     check(Path(navsim.__file__).resolve().parent == Path.cwd() / "navsim", "Unexpected NAVSIM import")
@@ -285,30 +403,15 @@ def main(out):
                        scorer_settings=settings, sampling=[40, 0.1])
     with (out / "environment.json").open("x") as stream:
         json.dump(environment, stream, indent=2, allow_nan=False)
-    window = scene_window(pickle.loads(raw), row)
-    build_start = time.perf_counter()
-    scene = Scene.from_scene_dict_list(window, None, 4, 10, SensorConfig.build_no_sensors())
-    scenario = NavSimScenario(scene, map_root=str(MAPS), map_version=VERSION)
-    check(scenario.token == TOKEN and scenario.log_name == LOG, "Wrong scenario")
-    dest = out / "offline_only"
-    processor = MetricCacheProcessor(str(dest), False, sampling)
-    proc_start = time.perf_counter()
-    cache = processor.compute_metric_cache(scenario)
-    computed = time.perf_counter()
-    validate(cache, row)
-    path = dest / LOG / "unknown" / TOKEN / "metric_cache.pkl"
-    check(cache.file_path == path, "Unexpected output path")
-    path.parent.mkdir(parents=True, exist_ok=False)
-    with path.open("xb") as stream:
-        stream.write(lzma.compress(pickle.dumps(cache, protocol=pickle.HIGHEST_PROTOCOL), preset=0))
-    written = time.perf_counter()
-    data = path.read_bytes()
-    new = pickle.loads(lzma.decompress(data))
-    validate(new, row)
+    if mode == "timing":
+        return run_timing(out, sampling, pilot_manifest(PILOT), start)
+    row, raw, old, split_sha, reference_path = verified_inputs(
+        PILOT, ROOT / "drivemem_data/navsim_logs/trainval" / (LOG + ".pkl"))
+    print("PILOT MEMORY INPUTS VERIFIED", LOG, TOKEN, flush=True)
+    scenario, new, data, processor_s, scene_s = build_one(out, sampling, row, raw, INDEX)
     reference = pickle.loads(lzma.decompress(old))
     validate(reference, row)
     print("CACHE ROUNDTRIP OK; comparing offline content", flush=True)
-    check(np.array_equal(cache.human_trajectory.poses, new.human_trajectory.poses), "Roundtrip changed poses")
     check(np.allclose(new.human_trajectory.poses, reference.human_trajectory.poses, rtol=0, atol=1e-6),
           "Reference pose mismatch")
     content = compare_content(new, reference, scenario, sampling)
@@ -321,7 +424,7 @@ def main(out):
                   timestamp_us=row["timestamp_us"], split_sha256=split_sha, log_sha256=sha(raw),
                   reference_sha256=sha(old), cache_sha256=sha(data), cache_bytes=len(data),
                   map_name=row["map_name"], map_version=VERSION, sampling=[40, 0.1],
-                  processor_seconds=computed-proc_start, scene_to_disk_seconds=written-build_start,
+                  processor_seconds=processor_s, scene_to_disk_seconds=scene_s,
                   total_seconds=time.perf_counter()-start, peak_process_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,
                   content=content, probe_pairs=len(results), metric_count_per_pair=len(METRICS),
                   max_metric_delta=max(r["max_metric_delta"] for r in results.values()),
@@ -333,4 +436,4 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2])
