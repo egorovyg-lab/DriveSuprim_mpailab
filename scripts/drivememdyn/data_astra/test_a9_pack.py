@@ -241,6 +241,34 @@ class PackTests(unittest.TestCase):
             with patch.object(pack.audit, "MARKER", sha(raw)):
                 pack.reference(wire.Writer(out2), root)
 
+    def test_relative_split_pins(self):
+        hashes = {str(p): sha((pack.ROOT / p).read_bytes())
+                  for p in (pack.NAVTEST, pack.NAVTEST.with_name("navtrain.yaml"))}
+        pack.check_pins(dict(hashes=hashes), dict(a7_pins={}))
+        with self.assertRaisesRegex(ValueError, "Historical input changed"):
+            pack.check_pins(dict(hashes={str(pack.NAVTEST): "bad"}), dict(a7_pins={}))
+        with self.assertRaisesRegex(ValueError, "Unexpected relative"):
+            pack.check_pins(dict(hashes={"../navtest.yaml": "bad"}), dict(a7_pins={}))
+
+    def test_reuse_only_pinned_jpegs(self):
+        old = self.root / "old"
+        name = "log/CAM_L0/a.jpg"
+        src = old / "inputs/photos" / name
+        src.parent.mkdir(parents=True)
+        src.write_bytes(b"abc")
+        (old / "index.json").write_bytes(b"not trusted")
+        wanted = {name: dict(size=3, sha256=sha(b"abc"))}
+        w = wire.Writer(self.out)
+        pack.reuse_photos(w, wanted, old)
+        self.assertEqual(list(w.index), ["inputs/photos/" + name])
+        src.write_bytes(b"bad")
+        self.assertEqual((self.out / "inputs/photos" / name).read_bytes(), b"abc")
+        other = self.root / "other"
+        other.mkdir()
+        with self.assertRaisesRegex(ValueError, "SHA/size mismatch"):
+            pack.reuse_photos(wire.Writer(other), wanted, old)
+        self.assertFalse((other / "verified.json").exists())
+
     def test_host_gate_stops_before_inputs(self):
         with patch.object(pack.socket, "gethostname", return_value="not-astra"), \
                 patch.object(pack.a8, "frozen_inputs") as load, \

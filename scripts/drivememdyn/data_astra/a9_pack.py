@@ -18,6 +18,7 @@ import a9_inventory as audit
 from a8_contract import TOKENS, read_json
 from a8_runtime import causal_frames
 from a9_pack_io import Writer, photos, regular, relative
+from audit_groups import NAVTEST
 from catalog_run import ROOT, SOURCE, git
 from catalog_tables import FIELDS, canonical, encoded, require, sha, unique
 
@@ -99,8 +100,30 @@ def reference(writer, root):
         writer.copy("a8_reference/" + name, root / name, pin)
 
 
+def check_pins(inputs, request):
+    for pins in (inputs["hashes"], request["a7_pins"]):
+        for name, pin in pins.items():
+            path = Path(name)
+            if not path.is_absolute():
+                require(path in (NAVTEST, NAVTEST.with_name("navtrain.yaml")),
+                        "Unexpected relative pin: " + name)
+                path = ROOT / path
+            regular(path)
+            require(a8.pre.digest(path) == pin, "Historical input changed: " + name)
+
+
+def reuse_photos(writer, wanted, previous):
+    # Treat the failed run as untrusted bytes, never as a manifest or accepted run.
+    require(previous.resolve(strict=True) == previous and previous.is_dir()
+            and not (previous / "verified.json").exists(), "Expected an unfinished photo source")
+    for name, row in sorted(wanted.items()):
+        source = previous / "inputs/photos" / relative(name)
+        require(regular(source).st_size == row["size"], "Wrong photo size: " + name)
+        writer.copy("inputs/photos/" + name, source, row["sha256"])
+
+
 def main():
-    require(len(sys.argv) == 1 and socket.gethostname().split(".")[0] == "astra"
+    require(sys.argv[1:] in ([], ["--reuse-mxltpkct"]) and socket.gethostname().split(".")[0] == "astra"
             and getpass.getuser() == "egorov", "Expected egorov@astra, no arguments")
     os.chdir(str(ROOT))
     require(git("branch", "--show-current") == "DriveMemDyn-DataAstra"
@@ -111,6 +134,7 @@ def main():
     require(all(pin in state for pin in (PENDING_SHA, PROTOCOL_SHA, audit.MARKER)),
             "STATE checkpoint does not contain accepted pins")
     inputs, request = a8.frozen_inputs()
+    check_pins(inputs, request)
     pilot = audit.audit_pilot(audit.PILOT, audit.MARKER)
     todo = audit.inventory(inputs, request)
     require(all(todo[k] == v for k, v in A91.items()) and len(todo["cells"]) == 12
@@ -143,7 +167,12 @@ def main():
             writer.raw("inputs/a7/" + name + ".jsonl", encoded(name, rows))
         for name, (source, pin) in logs.items():
             writer.copy("offline_only/trainval/" + name, source, pin)
-        photos(writer, wanted, archive_root, request["archives"])
+        if sys.argv[1:]:
+            previous = a8.BASE / "dataastra-a9-pack.mxltpkct"
+            print("RECHECK AND COPY JPEG", len(wanted), "from", previous, flush=True)
+            reuse_photos(writer, wanted, previous)
+        else:
+            photos(writer, wanted, archive_root, request["archives"])
         reference(writer, audit.PILOT)
         writer.json("control/assignment.json", dict(
             pool=request["selection"]["pool"], pilot=sorted(TOKENS),
@@ -170,9 +199,7 @@ def main():
             counts={n: len(r) for n, r in projection.items()}, logs=len(logs)))
         require(git("rev-parse", "HEAD") == revision and not git("status", "--porcelain"),
                 "Checkout changed")
-        for name, pin in dict(inputs["hashes"], **request["a7_pins"]).items():
-            regular(Path(name))
-            require(a8.pre.digest(Path(name)) == pin, "Historical input changed")
+        check_pins(inputs, request)
         require(audit.audit_pilot(audit.PILOT, audit.MARKER) == pilot, "Pilot changed")
         summary = dict(revision=revision, episodes=len(projection["bank_history"]),
                        frames=len(projection["bank_frames"]), photos=len(wanted),
