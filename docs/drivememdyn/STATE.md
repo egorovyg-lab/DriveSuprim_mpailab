@@ -29,6 +29,17 @@
 
 ## Точка возобновления
 
+**16.12.2026 — A8 ENGINEERING SMOKE PASS на Astra по выводу пользователя.** `b43b160b23c0103e6b2bec7f5dda30c2ef4d70ce`, `bash scripts/drivememdyn/data_astra/run_a8.sh`, `/auto/ws/diffusiondrive_workspace/exp_v2/dataastra-a8.zg1izskh`, `verified.json` SHA256 по логу `e2b87280c559b81a8d6234f08c01a5d4fda6df6aec8840e7cce76015f5c20bf7`. check/prepare/infer/score PASS 9,241/84,911/19,870/309,431 с. По проверкам launcher: 4 новых кэша, 1024 уникальные пары (token, absolute_id), 2056 вызовов (4×(256×2+2)), max_repeat_delta кандидатов 0,0 везде. Серверные файлы локально независимо не перечитывались.
+
+| Токен | baseline ID | local PDM | Допустимо из 256, включая baseline | ID обоих oracle | Оба regret |
+|---|---:|---:|---:|---:|---:|
+| 1a5fbad9ec9a52b9 | 3873 | 0.9735014240708214 | 256 | 5797 | 0.0015760222247016564 |
+| 23d78015952f5f06 | 7478 | 0.8225927905377208 | 254 | 4868 | 0.010553900289741014 |
+| 76176a7828aa5c3c | 7835 | 1.0 | 256 | 7835 | 0 |
+| c58059782d1b5565 | 1920 | 1.0 | 256 | 1920 | 0 |
+
+Только инженерная приёмка по A8_PLAN; не оценка памяти, EPDMS или доли исправимых ошибок на всём пуле. DataAstra: далее согласовать A9 — поэтапную разметку с возобновлением, проверкой ресурсов и учётом четырёх пилотных эпизодов без дублирования. Остальные 1176 не проверены, массовый запуск и query не разрешены.
+
 **16.12.2026 — A8 исправлен эталон ID, ожидается реальный повтор.** CPU-лог пользователя Astra: SHA файлов checkpoint и npy подтверждены; FP32 [8192,40,3], SHA256 C-order массива npy = student `f47c6383650c752be003f091510cbf8558deeebff08cb05a9c7f41e5679ddf77`, `agent.model.teacher.model._trajectory_head.vocab` `18a101fb60587aa7de811c71e4652f4009e3ddd4a9323148e505c744cfc5f78e`. Отличаются 536254/983040 элементов и все 8192 строки, max XY 0,000709533722 м (ID 7377), mean XY 0,000025215667 м. Совместимо с EMA, механизм не доказан. `check` до prepare сверяет NVML/CUDA и оба массива checkpoint; infer проверяет SHA teacher после загрузки и в каждом prediction, точные ID→план и final_traj без ослабления. Локально 41 DataAstra + 7 error_bank PASS, AST 3.9 PASS, включая синтетический разный teacher/student и отказ по неверному SHA. Ответственный DataAstra; пользователь запускает run_a8.sh в новом RUN_DIR. Ждать check/prepare/infer/score и verified.json, реального PASS ещё нет.
 
 **16.12.2026 — A8 STOP на сверке словаря.** После подтверждённого пользователем restart `egorov_drivesuprim` NVML и CUDA восстановились, видна одна GPU в ограниченном процессе. `64885dc`, `/auto/ws/diffusiondrive_workspace/exp_v2/dataastra-a8.whs2zs50`, prepare PASS 88,852 с. На `23d78015952f5f06` проверки входов и final_traj прошли, `a8_runtime.py:276` Loaded vocabulary mismatch до экспорта и scoring. `self.vocab` — параметр без градиента, strict load и обновление teacher по всем параметрам допускают отличие от исходного npy; фактическая причина не измерена. DataAstra: далее CPU-сверка SHA и словарей checkpoint teacher/student с npy, без повторного prepare; сохранить строгую связь ID и планов, добавить раннюю проверку GPU перед prepare при исправлении launcher.
