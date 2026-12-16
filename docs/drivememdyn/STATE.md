@@ -29,6 +29,8 @@
 
 ## Точка возобновления
 
+**16.12.2026 — пользователь согласовал переход к A9.** Владелец DataAstra. [План](A9_PLAN.md), готова A9.1 `python3 -B scripts/drivememdyn/data_astra/a9_inventory.py` без записи на сервере и без Docker. Локально AST 3.9 и синтетические проверки A8 4×256, отказа при повреждении кэша, 1176 пересекающихся историй PASS. Далее получить отчёт пользователя с Astra: сверка A8, SHA остатка, покрытие, ресурсы. Решить размер первой партии и ресурсные ограничения до вычислений. Двойной scoring сохранён, повторное использование A8 только после проверки совместимости, массовый запуск и query не открыты.
+
 **16.12.2026 — A8 ENGINEERING SMOKE PASS на Astra по выводу пользователя.** `b43b160b23c0103e6b2bec7f5dda30c2ef4d70ce`, `bash scripts/drivememdyn/data_astra/run_a8.sh`, `/auto/ws/diffusiondrive_workspace/exp_v2/dataastra-a8.zg1izskh`, `verified.json` SHA256 по логу `e2b87280c559b81a8d6234f08c01a5d4fda6df6aec8840e7cce76015f5c20bf7`. check/prepare/infer/score PASS 9,241/84,911/19,870/309,431 с. По проверкам launcher: 4 новых кэша, 1024 уникальные пары (token, absolute_id), 2056 вызовов (4×(256×2+2)), max_repeat_delta кандидатов 0,0 везде. Серверные файлы локально независимо не перечитывались.
 
 | Токен | baseline ID | local PDM | Допустимо из 256, включая baseline | ID обоих oracle | Оба regret |
