@@ -194,6 +194,40 @@ def compare_pool(own, reference, token):
     return result
 
 
+def diagnose_local(out, token, left, right, repeat_left, repeat_right):
+    """Failure-only evidence. Never substitute repeats for the original exports."""
+    folder = out / "local_failure"
+    folder.mkdir()
+
+    def record(name, pool):
+        save(folder / (name + ".json"), {k: v for k, v in pool.items()
+                                         if not k.startswith("teacher_")})
+
+    def diff(name, a, b):
+        report = compare_pool(a, b, token)
+        save(folder / (name + ".diff.json"), report)
+        brief = dict(pair=name, equal=a == b, fields=[k for k in a if a[k] != b[k]],
+                     common=report["common_count"], order=report["order_equal"],
+                     baseline=[a["baseline_id"], b["baseline_id"]],
+                     final_equal=report["final_traj_equal"],
+                     bad_plans=len(report["trajectory_mismatch_ids"]))
+        if "heads" in report:
+            brief.update(max_logits={k: v["max_abs_delta"] for k, v in report["heads"].items()},
+                         max_selection=report["selection_scores"]["max_abs_delta"])
+        print("LOCAL DIFF", token, json.dumps(brief), flush=True)
+
+    record("left", left)
+    record("right", right)
+    diff("original", left, right)
+    a = repeat_left()
+    record("left_repeat", a)
+    diff("left_repeat", left, a)
+    b = repeat_right()
+    record("right_repeat", b)
+    diff("right_repeat", right, b)
+    diff("repeated_pair", a, b)
+
+
 def gpu_gate(torch):
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     require(visible and visible != "-1" and "," not in visible, "Need one Slurm-visible GPU")
@@ -290,7 +324,13 @@ def infer(out, context, root, expected):
                     and torch.equal(image, image_list[-1]) and torch.equal(status, status_list[0]),
                     "Local independently assembled input parity failed: " + token)
             own = export(teacher(dict(camera_feature=[image], status_feature=[status])), token)
-            require(own == reference, "Local list/current output parity failed: " + token)
+            def again(images, statuses):
+                return export(teacher(dict(camera_feature=images, status_feature=statuses)), token)
+
+            if own != reference:
+                diagnose_local(out, token, reference, own,
+                               lambda: again(image_list, status_list), lambda: again([image], [status]))
+                raise ValueError("Local list/current output parity failed: " + token)
             ready_pins = {}
             for name, tensor in (("image", image), ("status", status)):
                 path = out / "ready_inputs" / (token + "." + name + ".npy")
@@ -306,7 +346,10 @@ def infer(out, context, root, expected):
                 else:
                     ready_status = value
             ready = export(teacher(dict(camera_feature=[ready_image], status_feature=[ready_status])), token)
-            require(ready == own, "Local disk-ready input output parity failed: " + token)
+            if ready != own:
+                diagnose_local(out, token, own, ready, lambda: again([image], [status]),
+                               lambda: again([ready_image], [ready_status]))
+                raise ValueError("Local disk-ready input output parity failed: " + token)
             save(out / "list_exports" / (token + ".json"), reference)
             manifests[token] = save(out / "exports" / (token + ".json"), own)
             torch.cuda.synchronize(device)

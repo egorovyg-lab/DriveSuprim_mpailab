@@ -372,6 +372,8 @@ class InferenceTests(unittest.TestCase):
                     ids = torch.arange(256)[None]
                     heads = {k: torch.zeros(1, 256) for k in (*error_bank.COMPONENTS, "imi")}
                     heads["ego_progress"][0, 7] = 2.
+                    if len(calls) == 14:
+                        heads["ego_progress"][0, 7] += 0.001
                     stage = dict(indices_absolute=ids, trajs=self.vocab[ids], layer_results=[heads])
                     return dict(trajectory_vocab=self.vocab, refinement=[stage], final_traj=self.vocab[[7]])
 
@@ -407,6 +409,18 @@ class InferenceTests(unittest.TestCase):
             self.assertEqual(inference["vocabulary_sha256"], pin)
             self.assertFalse(inference["gradients_enabled"])
             self.assertFalse((out / "offline_only").exists())
+            failed = root / "failed"
+            failed.mkdir()
+            with self.assertRaisesRegex(ValueError, "Local list/current"):
+                gpu.infer(failed, context, root, {})
+            self.assertEqual(calls[12:], [11, 1, 11, 1])
+            evidence = failed / "local_failure"
+            original = gpu.read_json(evidence / "original.diff.json")
+            self.assertGreater(original["heads"]["ego_progress"]["max_abs_delta"], 0)
+            self.assertTrue(original["final_traj_equal"])
+            self.assertEqual(gpu.read_json(evidence / "left_repeat.json"),
+                             gpu.read_json(evidence / "right_repeat.json"))
+            self.assertFalse((failed / "exports.json").exists())
             # A corrupted source photo is rejected by final pin verification.
             next((package / "inputs/photos").rglob("*.jpg")).write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "JPEG SHA changed"):
