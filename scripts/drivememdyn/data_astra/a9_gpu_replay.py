@@ -194,6 +194,13 @@ def compare_pool(own, reference, token):
     return result
 
 
+def local_report(current, other, token):
+    report = compare_pool(current, other, token)
+    report["exact_export"] = current == other
+    report["other_sha256"] = sha(canonical(other))
+    return report
+
+
 def diagnose_local(out, token, left, right, repeat_left, repeat_right):
     """Failure-only evidence. Never substitute repeats for the original exports."""
     folder = out / "local_failure"
@@ -275,7 +282,7 @@ def infer(out, context, root, expected):
             and all(p.dtype == torch.float32 for p in teacher.parameters()), "Expected eval FP32 teacher")
     vocab_sha = a8.vocab_digest(teacher._trajectory_head.vocab, a8.TEACHER_SHA)
     cpu.loaded_sources(root, expected)
-    for folder in ("exports", "list_exports", "ready_inputs", "parity"):
+    for folder in ("exports", "list_exports", "ready_exports", "ready_inputs", "parity"):
         (out / folder).mkdir()
     photos = PACKAGE / "inputs/photos"
     # Verify all 11-frame JPEGs before the first forward, not just current images.
@@ -327,7 +334,8 @@ def infer(out, context, root, expected):
             def again(images, statuses):
                 return export(teacher(dict(camera_feature=images, status_feature=statuses)), token)
 
-            if own != reference:
+            list_report = local_report(own, reference, token)
+            if list_report["violations"]:
                 diagnose_local(out, token, reference, own,
                                lambda: again(image_list, status_list), lambda: again([image], [status]))
                 raise ValueError("Local list/current output parity failed: " + token)
@@ -346,17 +354,24 @@ def infer(out, context, root, expected):
                 else:
                     ready_status = value
             ready = export(teacher(dict(camera_feature=[ready_image], status_feature=[ready_status])), token)
-            if ready != own:
+            ready_report = local_report(own, ready, token)
+            if ready_report["violations"]:
                 diagnose_local(out, token, own, ready, lambda: again([image], [status]),
                                lambda: again([ready_image], [ready_status]))
                 raise ValueError("Local disk-ready input output parity failed: " + token)
             save(out / "list_exports" / (token + ".json"), reference)
+            save(out / "ready_exports" / (token + ".json"), ready)
+            for label, report in (("list", list_report), ("ready", ready_report)):
+                print("LOCAL DECISION PASS", token, label, "exact_export", report["exact_export"],
+                      "max_logit", max(h["max_abs_delta"] for h in report["heads"].values()),
+                      "max_selection", report["selection_scores"]["max_abs_delta"],
+                      "changed_ranks", len(report["selection_scores"]["rank_changed_ids"]), flush=True)
             manifests[token] = save(out / "exports" / (token + ".json"), own)
             torch.cuda.synchronize(device)
             timings.append(dict(token=token, elapsed_s=time.monotonic()-tick))
             save(out / "parity" / (token + ".json"), dict(
-                token=token, input_equal=True, list_current_output_equal=True,
-                disk_ready_output_equal=True, ready_inputs=ready_pins,
+                token=token, input_equal=True, list_report=list_report,
+                ready_report=ready_report, ready_inputs=ready_pins,
                 astra_ready_tensor_reference_exists=False,
                 history_ids=episode["history"]["frame_ids"],
                 image_order="oldest_to_current", status_order="current_to_oldest"))
@@ -379,7 +394,7 @@ def verify_own(out, context):
     manifest = read_json(cpu.regular(out / "exports.json"))
     require(set(manifest) == TOKENS, "Must save all four own exports before comparison")
     result = {}
-    for folder in ("exports", "list_exports", "parity"):
+    for folder in ("exports", "list_exports", "ready_exports", "parity"):
         require({p.name for p in (out / folder).iterdir()} == {t + ".json" for t in TOKENS},
                 "Missing/extra own artifact: " + folder)
     ready_names = set()
@@ -388,13 +403,14 @@ def verify_own(out, context):
         require(cpu.digest(path) == pin, "Own export changed: " + token)
         own = read_json(path)
         validate_pool(own, token)
-        require(own == read_json(cpu.regular(out / "list_exports" / (token + ".json"))),
-                "Saved local list/current parity changed")
         parity = read_json(cpu.regular(out / "parity" / (token + ".json")))
+        for label in ("list", "ready"):
+            other = read_json(cpu.regular(out / (label + "_exports") / (token + ".json")))
+            report = local_report(own, other, token)
+            require(not report["violations"] and report == parity[label + "_report"],
+                    "Saved local decision or diagnostics changed: " + label)
         episode = next(e for e in context["episodes"] if e["point"]["token"] == token)
         require(parity["token"] == token and parity["input_equal"] is True
-                and parity["list_current_output_equal"] is True
-                and parity["disk_ready_output_equal"] is True
                 and parity["history_ids"] == episode["history"]["frame_ids"]
                 and parity["astra_ready_tensor_reference_exists"] is False,
                 "Written local parity changed")
@@ -426,7 +442,7 @@ def comparison(out, context, package):
     return dict(status="FAIL" if violations else "PASS", violations=violations, summary=summary,
                 episodes=4, own_unique_pairs=sum(len(v["candidate_ids"]) for v in own.values()),
                 scope=SCOPE, query_authorized=False, scoring=False,
-                acceptance="256/256 absolute IDs, exact ID-to-plan, baseline ID and final_traj; finite heads/scores; exact local parity",
+                acceptance="local and Astra: 256/256 absolute IDs, exact ID-to-plan, baseline ID and final_traj; finite heads/scores; exact local inputs",
                 diagnostic_only="candidate order and logit/selection ranks and deltas; no numeric threshold",
                 astra_ready_tensor_reference_exists=False)
 

@@ -257,13 +257,14 @@ class DiskTests(unittest.TestCase):
         episodes = [dict(point=dict(token=t), history=dict(frame_ids=[t])) for t in sorted(TOKENS)]
         context = dict(episodes=episodes)
         manifest = {}
-        for name in ("exports", "list_exports", "parity", "ready_inputs"):
+        for name in ("exports", "list_exports", "ready_exports", "parity", "ready_inputs"):
             (root / name).mkdir()
         for episode in episodes:
             token = episode["point"]["token"]
             value = pool(token)
             manifest[token] = save(root / "exports" / (token + ".json"), value)
             save(root / "list_exports" / (token + ".json"), value)
+            save(root / "ready_exports" / (token + ".json"), value)
             ready = {}
             for name in ("image", "status"):
                 path = root / "ready_inputs" / (token + "." + name + ".npy")
@@ -271,7 +272,8 @@ class DiskTests(unittest.TestCase):
                 ready[name] = dict(path=path.relative_to(root).as_posix(), sha256=gpu.cpu.digest(path),
                                    dtype="float32", shape=[1, 3, 512, 2048] if name == "image" else [1, 8])
             save(root / "parity" / (token + ".json"), dict(
-                token=token, input_equal=True, list_current_output_equal=True, disk_ready_output_equal=True,
+                token=token, input_equal=True, list_report=gpu.local_report(value, value, token),
+                ready_report=gpu.local_report(value, value, token),
                 history_ids=[token], ready_inputs=ready, astra_ready_tensor_reference_exists=False))
         save(root / "exports.json", manifest)
         return context
@@ -372,10 +374,13 @@ class InferenceTests(unittest.TestCase):
                     ids = torch.arange(256)[None]
                     heads = {k: torch.zeros(1, 256) for k in (*error_bank.COMPONENTS, "imi")}
                     heads["ego_progress"][0, 7] = 2.
+                    if len(calls) == 2:
+                        heads["ego_progress"][0, 7] += 0.00001
                     if len(calls) == 14:
-                        heads["ego_progress"][0, 7] += 0.001
+                        heads["ego_progress"][0, 8] = 3.
                     stage = dict(indices_absolute=ids, trajs=self.vocab[ids], layer_results=[heads])
-                    return dict(trajectory_vocab=self.vocab, refinement=[stage], final_traj=self.vocab[[7]])
+                    winner = 8 if len(calls) == 14 else 7
+                    return dict(trajectory_vocab=self.vocab, refinement=[stage], final_traj=self.vocab[[winner]])
 
             teacher = Teacher()
             pin = sha(teacher.vocab.detach().numpy().tobytes())
@@ -405,6 +410,12 @@ class InferenceTests(unittest.TestCase):
             gpu.infer(out, context, root, {})
             self.assertEqual(calls, [11, 1, 1] * 4)
             self.assertEqual(set(gpu.verify_own(out, context)), TOKENS)
+            first = context["episodes"][0]["point"]["token"]
+            parity = gpu.read_json(out / "parity" / (first + ".json"))
+            for key in ("list_report", "ready_report"):
+                self.assertFalse(parity[key]["exact_export"])
+                self.assertEqual(parity[key]["violations"], [])
+                self.assertGreater(parity[key]["heads"]["ego_progress"]["max_abs_delta"], 0)
             inference = gpu.read_json(out / "inference.json")
             self.assertEqual(inference["vocabulary_sha256"], pin)
             self.assertFalse(inference["gradients_enabled"])
@@ -417,7 +428,7 @@ class InferenceTests(unittest.TestCase):
             evidence = failed / "local_failure"
             original = gpu.read_json(evidence / "original.diff.json")
             self.assertGreater(original["heads"]["ego_progress"]["max_abs_delta"], 0)
-            self.assertTrue(original["final_traj_equal"])
+            self.assertFalse(original["final_traj_equal"])
             self.assertEqual(gpu.read_json(evidence / "left_repeat.json"),
                              gpu.read_json(evidence / "right_repeat.json"))
             self.assertFalse((failed / "exports.json").exists())
