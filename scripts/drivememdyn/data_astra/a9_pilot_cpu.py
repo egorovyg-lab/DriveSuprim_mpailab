@@ -1,4 +1,4 @@
-"""A9.5 CPU-only Slurm coordinator and four independent episode workers."""
+"""A9.5 CPU-only Slurm coordinator: four pilot workers or two recovery workers."""
 import contextlib
 import importlib.metadata
 import os
@@ -14,7 +14,57 @@ from pathlib import Path
 
 import a9_pilot as pilot
 from a8_contract import METRICS, SAFETY, read_json, save
-from catalog_tables import require
+from catalog_tables import canonical, require, sha
+
+LEGACY = "46d152bec3ce90cbc491f04bcf9c131710233258"
+LEGACY_BLOBS = {
+    "a9_pilot_cpu.py": "52c78ea8b76dee7bacd34a095394ec3625b1d10661ce50f2bbb52ae019e83bf3",
+    "test_a9_pilot.py": "f621e04cce8e8e067e5bf01ad20e58190ef0fe6666b03ce23dab99c2dc9587ad",
+}
+RECOVERY = "a9-pilot-bank.wnRW5Ge4"
+MISSING = ("599c87d20266518a", "498f6a834cab5dc3")
+
+
+def effective_protocol(raw):
+    settings = raw["settings"]
+    key = "stopped_speed_threshold"
+    require(settings[key] == "5e-03", "Unexpected raw TTC threshold")
+    fixed = dict(settings, stopped_speed_threshold=float(settings[key]))
+    require(fixed[key] == 0.005 and fixed["human_penalty_filter"] is True
+            and all(type(v) is float for k, v in fixed.items() if k != "human_penalty_filter"),
+            "Unexpected scorer settings types")
+    return dict(raw, settings=fixed)
+
+
+def binding(out, manifest):
+    if out.name != RECOVERY:
+        return pilot.bound_manifest(out, manifest)
+    # Reconstruct the original input manifest from Git, not from claims in
+    # the run directory. Only the CPU adapter and its tests changed in Python.
+    helpers = dict(manifest["helpers"])
+    require(LEGACY_BLOBS.keys() <= helpers.keys(), "Missing pilot helpers")
+    helpers.update(LEGACY_BLOBS)
+    return pilot.bound_manifest(out, dict(manifest, helpers=helpers, revision=LEGACY))
+
+
+def provenance(context, manifest, pin):
+    protocol = effective_protocol(context["protocol"])
+    return dict(revision=manifest["revision"], manifest_sha256=pin,
+                raw_protocol_id=pilot.cpu.PROTOCOL, effective_protocol=protocol,
+                effective_protocol_id=sha(canonical(protocol) + b"\n"))
+
+
+def check_protocol(out, dest, token, context):
+    path = dest / "scoring_adapter.json"
+    if out.name == RECOVERY and token not in MISSING:
+        require(not path.exists(), "Unexpected adapter on legacy score")
+    else:
+        require(read_json(pilot.cpu.regular(path)) == context["adapter"],
+                "Scoring adapter changed")
+
+
+def workers_for(out):
+    return 2 if out.name == RECOVERY else 4
 
 THREADS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
            "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS")
@@ -77,7 +127,7 @@ def context_and_manifest(out, full_verify=True):
     causal = pilot.input_context(pilot.gpu.PACKAGE)
     expected = pilot.gpu.runtime_pins(Path.cwd(), causal)
     manifest = pilot.identity(causal, Path.cwd())
-    pin = pilot.bound_manifest(out, manifest)
+    pin = binding(out, manifest)
     # Coordinator verifies the full package once before workers and once before
     # final acceptance. Workers recheck pinned control/protocol/causal metadata,
     # source/maps, then their own raw log immediately BEFORE pickle. Do not have
@@ -98,6 +148,7 @@ def context_and_manifest(out, full_verify=True):
                 for n in causal["request"]["environment"]["observed"]["packages"]}
     require(packages == causal["request"]["environment"]["observed"]["packages"],
             "A8 package versions changed")
+    full["adapter"] = provenance(full, manifest, pin)
     return full, pin, expected, maps, manifest
 
 
@@ -114,6 +165,7 @@ def production_functions(context, expected):
     settings = {k: v for k, v in config["config"].items() if not k.startswith("_")}
     require(settings == context["protocol"]["settings"]
             and settings["human_penalty_filter"] is True, "Scorer settings changed")
+    settings = effective_protocol(context["protocol"])["settings"]
     sampling = TrajectorySampling(num_poses=40, interval_length=0.1)
     cache.MAPS = pilot.cpu.MAPS
     pilot.cpu.loaded_sources(root, expected)
@@ -147,7 +199,11 @@ def worker(out, number):
     try:
         context, pin, expected, maps, manifest = context_and_manifest(out, full_verify=False)
         build, probe = production_functions(context, expected)
-        for episode in context["episodes"][number::4]:
+        partition = context["episodes"][number::4]
+        if out.name == RECOVERY:
+            partition = [e for e in context["episodes"] if e["point"]["token"] == MISSING[number]]
+            require(len(partition) == 1, "Missing recovery token")
+        for episode in partition:
             token = episode["point"]["token"]
             infer = pilot.accepted(out, "infer", token, pin)
             require(infer is not None, "Missing committed inference")
@@ -156,10 +212,13 @@ def worker(out, number):
             done = pilot.accepted(out, "score", token, pin)
             log_pin = context["log_sha256"][episode["point"]["log"] + ".pkl"]
             if done is not None:
+                check_protocol(out, done, token, context)
                 pilot.verify_score(done, episode, pool, log_pin, model_id)
                 print("REUSE SCORE", token, flush=True)
                 continue
             dest = pilot.transaction(out, "score", token, pin)
+            save(dest / "scoring_adapter.json", context["adapter"])
+            check_protocol(out, dest, token, context)
             pilot.score_episode(dest, pilot.gpu.PACKAGE, context, episode, pool, build, probe, model_id)
             # Recheck dependencies before publishing an episode, not only at job end.
             pilot.cpu.source_pins(Path.cwd(), context)
@@ -185,6 +244,7 @@ def verify_all(out, context, pin):
         infer = pilot.accepted(out, "infer", token, pin)
         score = pilot.accepted(out, "score", token, pin)
         require(infer is not None and score is not None, "Incomplete pilot")
+        check_protocol(out, score, token, context)
         pool = pilot.verify_inference(infer, token)
         reports.append(pilot.verify_score(score, e, pool, context["log_sha256"][e["point"]["log"] + ".pkl"],
                                           pilot.cpu.digest(infer / "inference.json")))
@@ -200,7 +260,9 @@ def verify_all(out, context, pin):
                 "Completion timing/error provenance changed")
     return dict(status="PASS", schema=pilot.SCHEMA, episodes=12, unique_pairs=3072, calls=6168,
                 metrics=list(METRICS), absolute_atol=1e-8, rtol=0, safety=list(SAFETY), safety_atol=0,
-                workers=4, threads_per_worker=1, manifest_sha256=pin, summary=reports,
+                workers=workers_for(out), threads_per_worker=1, manifest_sha256=pin, summary=reports,
+                adapter=context["adapter"],
+                legacy_score_tokens=sorted(set(tokens)-set(MISSING)) if out.name == RECOVERY else [],
                 scope=pilot.cpu.SCOPE, query_authorized=False,
                 completion=completion,
                 accepted_markers={stage + "/" + t: pilot.cpu.digest(out / "accepted" / stage / (t + ".json"))
@@ -214,14 +276,14 @@ def launch_workers(out):
         logdir = out / "worker_logs"
         logdir.mkdir(exist_ok=True)
         require(logdir.resolve() == logdir, "Unsafe worker log directory")
-        for n in range(4):
+        for n in range(workers_for(out)):
             stream = (logdir / (str(n) + "-" + uuid.uuid4().hex + ".log")).open("xb")
             streams.append(stream)
             children.append(subprocess.Popen(
                 [sys.executable, "-Bu", str(Path(__file__).resolve()), "worker", str(out), str(n)],
                 stdout=stream, stderr=subprocess.STDOUT))
         statuses = [p.wait() for p in children]
-        require(statuses == [0]*4, "Worker exit statuses: " + str(statuses))
+        require(statuses == [0]*workers_for(out), "Worker exit statuses: " + str(statuses))
         return statuses
     finally:
         for p in children:
@@ -243,20 +305,22 @@ def main():
     phase, out = sys.argv[1], Path(sys.argv[2])
     guard(out)
     if phase == "worker":
-        require(len(sys.argv) == 4 and sys.argv[3] in ("0", "1", "2", "3")
+        require(len(sys.argv) == 4 and sys.argv[3] in [str(i) for i in range(workers_for(out))]
                 and os.environ.get("A9_PILOT_PARENT") == str(os.getppid()), "Internal worker only")
         # Survives coordinator SIGKILL: an old still-running worker prevents a
         # replacement from scoring its partition concurrently.
         with lock(out, "worker-" + sys.argv[3] + ".lock"):
             worker(out, int(sys.argv[3]))
         return
-    require(os.environ.get("SLURM_CPUS_PER_TASK") == "4", "Need exactly four allocated CPUs")
+    require(os.environ.get("SLURM_CPUS_PER_TASK") == str(workers_for(out)), "Wrong CPU allocation")
     with lock(out):
         tick = time.monotonic()
         try:
             no_active_workers(out)
             context, pin, expected, maps, manifest = context_and_manifest(out)
             tokens = [e["point"]["token"] for e in context["episodes"]]
+            if out.name == RECOVERY:
+                require(set(MISSING) <= set(tokens), "Unexpected recovery selection")
             pilot.registry(out, "infer", tokens)
             pilot.registry(out, "score", tokens)
             for token in tokens:
@@ -265,7 +329,10 @@ def main():
                 pilot.verify_inference(dest, token)
                 # Fail before any new work if an already accepted result is corrupt.
                 done = pilot.accepted(out, "score", token, pin)
+                if out.name == RECOVERY and token not in MISSING:
+                    require(done is not None, "Legacy score missing: " + token)
                 if done is not None:
+                    check_protocol(out, done, token, context)
                     e = next(e for e in context["episodes"] if e["point"]["token"] == token)
                     pilot.verify_score(done, e, pilot.verify_inference(dest, token),
                                        context["log_sha256"][e["point"]["log"] + ".pkl"],

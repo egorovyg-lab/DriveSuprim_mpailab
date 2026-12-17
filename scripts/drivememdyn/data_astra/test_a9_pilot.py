@@ -103,8 +103,25 @@ class PilotTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.context = fixture(self.root)
+        self.context["adapter"] = {"revision": "synthetic"}
         self.out = self.root / "serial"
         self.out.mkdir()
+
+    def test_ttc_type_and_legacy_binding(self):
+        raw = dict(settings=dict(stopped_speed_threshold="5e-03", human_penalty_filter=True))
+        fixed = cpu.effective_protocol(raw)
+        self.assertEqual(fixed["settings"]["stopped_speed_threshold"], 0.005)
+        self.assertEqual(raw["settings"]["stopped_speed_threshold"], "5e-03")
+        raw["settings"]["stopped_speed_threshold"] = "5e-02"
+        with self.assertRaises(ValueError):
+            cpu.effective_protocol(raw)
+        out = self.root / cpu.RECOVERY
+        out.mkdir()
+        helpers = dict.fromkeys(cpu.LEGACY_BLOBS, "new")
+        pin = save(out / "manifest.json", dict(revision=cpu.LEGACY, helpers=cpu.LEGACY_BLOBS, seed=42))
+        self.assertEqual(cpu.binding(out, dict(revision="new", helpers=helpers, seed=42)), pin)
+        with self.assertRaises(ValueError):
+            cpu.binding(out, dict(revision="new", helpers=helpers, seed=41))
 
     def completed(self):
         for n in range(4):
@@ -177,6 +194,7 @@ class PilotTests(unittest.TestCase):
                 (score / "episode.json").write_bytes(canonical(saved_episode)+b"\n")
                 score_marker = parallel / "accepted/score" / (token + ".json")
                 m = read_json(score_marker)
+                m["artifacts"]["scoring_adapter.json"] = save(score / "scoring_adapter.json", self.context["adapter"])
                 m["artifacts"]["episode.json"] = pilot.cpu.digest(score / "episode.json")
                 score_marker.write_bytes(canonical(m)+b"\n")
             save(parallel / "cpu_completion.json", dict(invocation_artifacts={}))
@@ -339,6 +357,12 @@ class PilotTests(unittest.TestCase):
         self.assertTrue(all(n.startswith(("inputs/a7/", "control/")) for n in seen))
 
     def test_cpu_normal_entry_score_verify_and_resume(self):
+        self.exercise_cpu(False)
+
+    def test_cpu_recover_ten_plus_two(self):
+        self.exercise_cpu(True)
+
+    def exercise_cpu(self, recovery):
         checkpoint = self.root / "fake.ckpt"
         checkpoint.write_bytes(b"synthetic-checkpoint")
         # Production worker/main wrappers, injected scorer/data dependencies only.
@@ -357,6 +381,12 @@ class PilotTests(unittest.TestCase):
             stack.enter_context(patch.object(pilot.cpu, "map_pins", return_value={}))
             stack.enter_context(patch.object(pilot.cpu, "package_context", return_value=self.context))
             stack.enter_context(patch.dict(os.environ, {"SLURM_CPUS_PER_TASK": "4", "SLURM_JOB_ID": "synthetic"}))
+            missing = tuple(e["point"]["token"] for e in self.context["episodes"][4::4])
+            if recovery:
+                self.out = self.root / cpu.RECOVERY
+                self.out.mkdir()
+                stack.enter_context(patch.object(cpu, "MISSING", missing))
+                os.environ["SLURM_CPUS_PER_TASK"] = "2"
             for e in self.context["episodes"]:
                 token = e["point"]["token"]
                 dest = pilot.transaction(self.out, "infer", token, PIN)
@@ -366,8 +396,14 @@ class PilotTests(unittest.TestCase):
                      tf32=False, cudnn_benchmark=False, checkpoint_sha256=pilot.gpu.pre.WEIGHTS,
                      vocabulary_key=pilot.a8.TEACHER_KEY, input_frame=token, gpu=dict(name="synthetic A100")))
                 pilot.commit(self.out, "infer", token, dest, PIN)
+                if recovery and token not in missing:
+                    old = pilot.transaction(self.out, "score", token, PIN)
+                    pilot.score_episode(old, self.root / "package", self.context, e,
+                                        self.context["pools"][token], build, probe,
+                                        pilot.cpu.digest(dest / "inference.json"))
+                    pilot.commit(self.out, "score", token, old, PIN)
             def workers(out):
-                for n in range(4):
+                for n in range(cpu.workers_for(out)):
                     cpu.worker(out, n)
             launch = stack.enter_context(patch.object(cpu, "launch_workers", side_effect=workers))
             argv = ["a9_pilot_cpu.py", "score", str(self.out)]
@@ -384,7 +420,8 @@ class PilotTests(unittest.TestCase):
             self.assertEqual((self.out / "verified.json").read_bytes(), marker)
             report = read_json(self.out / "verified.json")
             self.assertEqual((report["episodes"], report["unique_pairs"], report["calls"]), (12, 3072, 6168))
-            self.assertEqual(len(report["completion"]["worker_runs"]), 4)
+            self.assertEqual(len(report["completion"]["worker_runs"]), 2 if recovery else 4)
+            self.assertEqual(len(report["legacy_score_tokens"]), 10 if recovery else 0)
 
     def test_ast39_and_launch_scope(self):
         folder = Path(__file__).parent

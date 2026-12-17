@@ -30,7 +30,11 @@ if [[ "$A9_PILOT_PHASE" = infer ]]; then
     [[ "$SLURM_JOB_GPUS" != *,* ]]
     if [[ -z "${A9_PILOT_RUN:-}" ]]; then A9_PILOT_RUN="$(mktemp -d "$runtime/a9-pilot-${SLURM_JOB_ID}.XXXXXXXX")"; fi
 else
-    test "${SLURM_CPUS_PER_TASK:-}" = 4
+    if [[ "${A9_PILOT_RUN:-}" = "$runtime/a9-pilot-bank.wnRW5Ge4" ]]; then
+        test "${SLURM_CPUS_PER_TASK:-}" = 2
+    else
+        test "${SLURM_CPUS_PER_TASK:-}" = 4
+    fi
     test -z "${SLURM_JOB_GPUS:-}"
     for value in "${SLURM_GPUS:-}" "${SLURM_GPUS_ON_NODE:-}"; do [[ -z "$value" || "$value" = 0 ]]; done
     : "${A9_PILOT_RUN:?Set exact existing GPU RUN_DIR; no implicit selection}"
