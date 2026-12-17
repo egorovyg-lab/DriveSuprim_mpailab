@@ -138,9 +138,9 @@ def context_and_manifest(out, full_verify=True):
         full = dict(causal, protocol=pilot.gpu.read_pinned(
             pilot.gpu.PACKAGE, causal["files"], "a8_reference/protocol.json"))
     require(full["files"] == causal["files"], "Package changed")
-    provenance = pilot.gpu.read_pinned(pilot.gpu.PACKAGE, full["files"], "control/provenance.json")
+    package_info = pilot.gpu.read_pinned(pilot.gpu.PACKAGE, full["files"], "control/provenance.json")
     full.update(episodes=causal["episodes"], photos=causal["photos"],
-                log_sha256=provenance["log_sha256"])
+                log_sha256=package_info["log_sha256"])
     maps = pilot.cpu.map_pins(pilot.cpu.MAPS, full)
     require(pilot.cpu.digest(pilot.gpu.PACKAGE / "a8_reference/protocol.json") == pilot.cpu.PROTOCOL,
             "Protocol changed")

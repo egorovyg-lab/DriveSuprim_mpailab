@@ -107,6 +107,29 @@ class PilotTests(unittest.TestCase):
         self.out = self.root / "serial"
         self.out.mkdir()
 
+    def test_coordinator_and_worker_construct_adapter(self):
+        raw = dict(settings=dict(stopped_speed_threshold="5e-03", human_penalty_filter=True))
+        causal = dict(files={}, episodes=[], photos={},
+                      request=dict(environment=dict(observed=dict(packages={}))))
+        metadata = {"a8_reference/protocol.json": raw,
+                    "control/provenance.json": dict(log_sha256={"log.pkl": PIN})}
+        with ExitStack() as stack:
+            for module, name, value in (
+                    (pilot, "input_context", causal), (pilot.gpu, "runtime_pins", {}),
+                    (pilot, "identity", dict(revision="fixed")), (cpu, "binding", PIN),
+                    (pilot.cpu, "package_context", dict(files={}, protocol=raw)),
+                    (pilot.cpu, "map_pins", {}), (pilot.cpu, "digest", pilot.cpu.PROTOCOL)):
+                stack.enter_context(patch.object(module, name, return_value=value))
+            stack.enter_context(patch.object(pilot.gpu, "read_pinned",
+                                             side_effect=lambda root, files, key: metadata[key]))
+            for full_verify in (True, False):
+                context = cpu.context_and_manifest(self.out, full_verify)[0]
+                self.assertEqual(context["log_sha256"], {"log.pkl": PIN})
+                adapter = context["adapter"]
+                self.assertEqual(adapter["manifest_sha256"], PIN)
+                self.assertEqual(adapter["effective_protocol"]["settings"]["stopped_speed_threshold"], 0.005)
+                self.assertEqual(context["protocol"]["settings"]["stopped_speed_threshold"], "5e-03")
+
     def test_ttc_type_and_legacy_binding(self):
         raw = dict(settings=dict(stopped_speed_threshold="5e-03", human_penalty_filter=True))
         fixed = cpu.effective_protocol(raw)
