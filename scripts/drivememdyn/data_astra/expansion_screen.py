@@ -33,6 +33,7 @@ def screen(data, audit, load):
         reasons[sid].add("navtest")
     categories = Counter()
     review = []
+    training = []
     for i, sid in enumerate(prefixes):
         if sid not in new:
             continue
@@ -43,11 +44,14 @@ def screen(data, audit, load):
         else:
             categories["unknown" if not roles[sid] else "training_history"] += 1
             review.append(i)
+            if roles[sid]:
+                training.append(i)
     no_window = sorted(name for name, row in data["archives"]["logs"].items()
                        if not row["counts"].get("metadata_5s"))
     check(len(no_window) == 3, "A3 eligibility changed")
     return dict(scope="E2_metadata_only_no_admission", bank_changed=False, query_authorized=False,
                 counts=categories, review_only_zero_based_sorted_prefix_indices=review,
+                training_history_indices=training,
                 excluded_logs_without_5s=no_window)
 
 
