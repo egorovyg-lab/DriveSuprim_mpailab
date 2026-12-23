@@ -23,7 +23,7 @@ PLANS = {
 }
 
 
-def measure(name, frames, t, breaks, valid, poses, selected, continuous, frozen=None):
+def measure(name, frames, t, breaks, valid, poses, selected, continuous, frozen=None, collect=None):
     from audit_metadata import windows
     from audit_stride import STEP_US
     from audit_camera_archives import camera_paths
@@ -57,6 +57,8 @@ def measure(name, frames, t, breaks, valid, poses, selected, continuous, frozen=
             if len(paths[j]) != 3:
                 raise ValueError("Missing or invalid history camera path: " + name)
         images = {p for j in indices for p in paths[j]}
+        if collect is not None:
+            collect(seconds, images)
         union.update(images)
         row = dict(paired=len(paired), paired_groups=int(bool(paired)), joint=len(joint),
                    images=len(images), cumulative_images=len(union))
