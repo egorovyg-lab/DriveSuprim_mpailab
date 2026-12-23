@@ -62,7 +62,7 @@ def prepare():
                           for n, r in data["archives"]["logs"].items()})
 
 
-def scan(d):
+def scan(d, history_observer=None):
     import audit_metadata as a2
     from audit_stride import select
 
@@ -94,6 +94,8 @@ def scan(d):
                 if not continuous(j):
                     rejected.add(frame["token"])
         sid = row["prefix"]
+        if history_observer is not None:
+            history_observer(name, sid, frames, t, breaks, valid, poses, selected, continuous)
         if sid not in groups:
             return
         i = groups[sid]
@@ -146,26 +148,33 @@ def scan(d):
                 keep_by_sorted_navtrain_log_index={i: keep[n] for i, n in enumerate(names) if n in keep})
 
 
-def main():
+def main(multiscale=False):
     if socket.gethostname().split(".")[0] != "astra" or Path.home() != Path("/home/egorov"):
         sys.exit("Expected egorov@astra")
     payload = prepare()
+    if multiscale:
+        raw = (Path.home() / "dataastra-e21.JjwOxXWi/audit.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != "ab6057bdcfafcbc41e0d666421707fb00005c2820579b2b89f025c97495033da":
+            raise ValueError("E2.1 reference changed")
     folder = Path(__file__).parent
+    modules = ["audit_metadata", "audit_camera_archives", "audit_stride", "expansion_audit"]
+    if multiscale:
+        modules.append("expansion_history")
     loader = """
 import sys, types
-for name in ('audit_metadata','audit_camera_archives','audit_stride','expansion_audit'):
+for name in sys.argv.pop(1).split(','):
     mod = types.ModuleType(name)
     sys.modules[name] = mod
     exec(compile(sys.argv.pop(1), name+'.py', 'exec'), vars(mod))
 import json
 print(json.dumps(mod.scan(json.load(sys.stdin)), sort_keys=True, separators=(',', ':')))
 """
-    sources = [(folder / (name + ".py")).read_text(encoding="utf8") for name in
-               ("audit_metadata", "audit_camera_archives", "audit_stride", "expansion_audit")]
+    sources = [(folder / (name + ".py")).read_text(encoding="utf8") for name in modules]
     subprocess.run(["docker", "exec", "-i", "-e", "CUDA_VISIBLE_DEVICES=",
                     "-e", "OPENBLAS_NUM_THREADS=1", "-e", "OMP_NUM_THREADS=1",
                     "egorov_drivesuprim", "/opt/conda/envs/drivesuprim/bin/python",
-                    "-Bu", "-c", loader, *sources], input=json.dumps(payload).encode(), check=True)
+                    "-Bu", "-c", loader, ",".join(modules), *sources],
+                   input=json.dumps(payload).encode(), check=True)
 
 
 if __name__ == "__main__":
