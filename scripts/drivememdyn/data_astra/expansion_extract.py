@@ -29,7 +29,7 @@ def plan(root, log):
     return files, hashes
 
 
-def histories(data):
+def histories(data, report_centres=None, check_selection=False):
     import audit_metadata as a2
     import yaml
 
@@ -43,8 +43,19 @@ def histories(data):
             return (10 <= i < len(t)-10 and breaks[i+10] == breaks[i-10]
                     and a2.duration_ok(t, i, i+10, 5))
 
+        if check_selection:
+            from audit_stride import select
+            expected = {p["index"] for p in select(frames, t, breaks, valid, poses, selected, name,
+                                                    row["prefix"]) if p["keep"] and continuous(p["index"])}
+
+        def report(seconds, stride, paired):
+            if check_selection and seconds == 5:
+                require(stride == expected, "E2.1 decision indices changed: " + name)
+            report_centres(name, row["prefix"], frames, seconds, stride, paired)
+
         rows[name] = measure(name, frames, t, breaks, valid, poses, selected, continuous,
-                             collect=lambda s, keys: paths[s].update(keys))
+                             collect=lambda s, keys: paths[s].update(keys),
+                             report_centres=report if report_centres is not None else None)
 
     for j in sorted(PLANS["plan150"]):
         name = names[j]

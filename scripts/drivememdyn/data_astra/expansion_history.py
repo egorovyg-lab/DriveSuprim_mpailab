@@ -23,7 +23,8 @@ PLANS = {
 }
 
 
-def measure(name, frames, t, breaks, valid, poses, selected, continuous, frozen=None, collect=None):
+def measure(name, frames, t, breaks, valid, poses, selected, continuous, frozen=None, collect=None,
+            report_centres=None):
     from audit_metadata import windows
     from audit_stride import STEP_US
     from audit_camera_archives import camera_paths
@@ -49,6 +50,8 @@ def measure(name, frames, t, breaks, valid, poses, selected, continuous, frozen=
     union = set()
     for seconds in SECONDS:
         paired = base & eligible[seconds]
+        if report_centres is not None:
+            report_centres(seconds, frozenset(stride[seconds]), frozenset(paired))
         joint &= paired
         centres = paired if frozen is not None else stride[seconds] | paired
         indices = {j for i in centres for j in range(i - 2*seconds, i+1)}
