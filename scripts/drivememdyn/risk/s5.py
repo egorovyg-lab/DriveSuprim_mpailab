@@ -10,7 +10,7 @@ import numpy as np
 from v1 import RUNS, check, load
 
 
-def rankings(parent):
+def rankings(parent, *, five_files=False):
     prior, report, records, _ = load(parent, RUNS[0])
     link = prior["provenance"]["H1_1"]
     root = parent / link["root"].split("/")[-1]
@@ -26,10 +26,21 @@ def rankings(parent):
     check(marker["status"] == "PASS" and marker["query_authorized"] is False
           and marker["schema"] == "h1.1-full-ranking-descriptive-v1", "H1.1 marker")
     files = marker["artifacts"]
-    execution = json.loads(verified("execution.json", files["execution.json"]))
-    check(execution["job_id"] == "367493" and execution["revision"] == link["execution_revision"]
-          and execution["dirty"] is False and execution["exit_status"] == 0
-          and not any(execution[k] for k in ("gpu", "training", "query_authorized", "scoring")), "execution")
+    if five_files:
+        parity = report["H1.1_parity"]["full"]
+        check(not (root / "execution.json").exists()
+              and files["execution.json"] == "1a95b772eac270f3849060f1cf2e6ea206d354bb3e80ccd10a2277727eb26a00"
+              and link["execution_revision"] == "66a7ca3f28191cde32b34f8685eedfbfadaeb5e5"
+              and root.name == "h1-rank-audit-367493.Kyh8bfro"
+              and parity["centers"] == 1180 and parity["directed_pairs"] == 638204
+              and parity["max_score_abs_delta"] <= 2e-12
+              and all(marker["provenance"][k] == prior["provenance"][k]
+                      for k in ("cache", "labels", "used_label_files")), "five-file handoff")
+    else:
+        execution = json.loads(verified("execution.json", files["execution.json"]))
+        check(execution["job_id"] == "367493" and execution["revision"] == link["execution_revision"]
+              and execution["dirty"] is False and execution["exit_status"] == 0
+              and not any(execution[k] for k in ("gpu", "training", "query_authorized", "scoring")), "execution")
     rows = [r for r in records if r["population"] == "full"]
     centers = [json.loads(line) for line in verified("centers.jsonl", files["centers.jsonl"]).splitlines()]
     check(len(rows) == len(centers) == len({r["token"] for r in rows}) == 1180, "N")
@@ -108,16 +119,19 @@ def concordance(rows, scores):
                 leave_one_range=[min(leave), max(leave)])
 
 
-def analyze(parent):
-    rows, offsets, donors, scores = rankings(parent)
+def analyze(parent, *, five_files=False):
+    rows, offsets, donors, scores = rankings(parent, five_files=five_files)
     results = {}
     for mix, s in zip(("0.5", "0.75"), fifth(rows, offsets, donors, scores)):
         r = concordance(rows, s)
         check([r[k] for k in ("cells", "mixed", "positives", "negatives", "prefixes",
                               "informative", "pairs")] == [79, 31, 75, 551, 29, 20, 1757], "v1 counts")
         results[mix] = r
+    if five_files:
+        results["H1.1_execution"] = "not rechecked; pinned H1.2 parity only"
     return results
 
 
 if __name__ == "__main__":
-    print(json.dumps(analyze(Path(sys.argv[1])), allow_nan=False))
+    check(len(sys.argv) == 2 or (len(sys.argv) == 3 and sys.argv[2] == "--five-files"), "arguments")
+    print(json.dumps(analyze(Path(sys.argv[1]), five_files=len(sys.argv) == 3), allow_nan=False))
