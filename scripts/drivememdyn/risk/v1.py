@@ -52,6 +52,10 @@ def load(parent, run):
 
 
 def replay(parent):
+    return validated(parent)[0]
+
+
+def validated(parent):
     old, _, prior, original = load(parent, RUNS[0])
     new, report, rows, folds = load(parent, RUNS[1])
     link = new["provenance"]["H1_2"]
@@ -89,7 +93,7 @@ def replay(parent):
                                    abs_tol=1e-12) and ci["valid"] + ci["empty"] == 2000, "contrast")
                 result[control + "_CI"] = ci
             output[key] = result
-    return output
+    return output, prior, groups, report
 
 
 if __name__ == "__main__":
