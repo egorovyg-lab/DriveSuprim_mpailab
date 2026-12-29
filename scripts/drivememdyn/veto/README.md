@@ -57,3 +57,63 @@ Top-1 DriveSuprim и в скольких — ещё хотя бы одну ал�
 
 Локальная проверка без реальных входов из корня репозитория:
 `python -B -m unittest -v scripts.drivememdyn.veto.test_id_coverage`.
+
+## МГУ270: предварительная проверка входов
+
+Одна команда для пользователя, только при неизменных общих входах. Не требует
+checkout на сервере. Проверяет SHA256 восьми файлов (два маркера, индекс A9.7,
+пять файлов H1.1) и метаданные 1180 экспортов по закреплённому индексу.
+Из строк индекса нужны только источник и путь экспорта. `centers.jsonl`
+хешируется как байты. Не открывает экспорты: их SHA256 и форматы проверяет
+`census()` при чтении, **если** отдельно согласован расчёт. Предварительная
+проверка не резервирует ресурсы и не заменяет проверку входов при расчёте.
+
+```bash
+/usr/bin/python3 -IBS -c '
+import hashlib, json, os, stat
+from pathlib import Path
+root = Path("/scratch/pr0201/drivememdyn")
+a = root / "runtime/a9-consolidated-TyZ0T4q4"
+h = root / "runtime/h1-rank-audit-367493.Kyh8bfro"
+left = 64 << 20
+def need(ok, what):
+    if not ok:
+        raise SystemExit("VETO STOP: " + what)
+def checked(p, pin):
+    global left
+    tag = p.parent.name + "/" + p.name
+    need(p.resolve() == p and p.is_file(), "missing or linked " + tag)
+    n = p.stat().st_size
+    need(0 < n <= left, "size or read limit " + tag)
+    with p.open("rb") as f:
+        raw = f.read(n + 1)
+    need(len(raw) == n and hashlib.sha256(raw).hexdigest() == pin, "SHA256 " + tag)
+    left -= n
+    print("SHA256 OK", tag, n)
+    return raw
+def marker(d, pin):
+    m = json.loads(checked(d / "verified.json", pin))
+    need(m["status"] == "PASS" and m["query_authorized"] is False, d.name)
+    return m["artifacts"]
+am = marker(a, "f747a89ccd4377d276e5faa418144b5d6d77304c654e9195d8c507343bc5c662")
+hm = marker(h, "40ba577422707660dd7ead198e3c7604d9816278b1894e4c7095e39e762db78b")
+need(am["index.json"] == "70b141b4bbafea2e8d204316a4f140f1b4bd335b641692123945a7e5e67ec4cd", "index pin")
+idx = json.loads(checked(a / "index.json", am["index.json"]))
+need(idx["query_authorized"] is False and len(idx["rows"]) == 1180, "A9.7 scope")
+for name in ("execution.json", "centers.jsonl", "full-current-offsets.npy", "full-current-donors.npy", "full-current-scores.npy"):
+    checked(h / name, hm[name])
+total = 0
+for i, row in enumerate(idx["rows"]):
+    key = "export" if row["origin"] == "a8" else "score/export.json"
+    p = Path(row["files"][key]["path"])
+    tag = "export row " + str(i)
+    need(root in p.parents and ".." not in p.parts, tag)
+    try:
+        s = p.lstat()
+    except OSError as e:
+        raise SystemExit("VETO STOP: " + tag + " errno=" + str(e.errno)) from None
+    need(stat.S_ISREG(s.st_mode) and s.st_size > 0 and os.access(p, os.R_OK), tag)
+    total += s.st_size
+print("VETO PREFLIGHT OK sha256=8 exports_metadata=1180 export_bytes=", total)
+'
+```
