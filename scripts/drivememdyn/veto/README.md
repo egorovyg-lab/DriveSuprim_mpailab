@@ -120,6 +120,17 @@ print("VETO PREFLIGHT OK sha256=8 exports_metadata=1180 export_bytes=", total)
 
 ## Один CPU-запуск V1 на МГУ270
 
+**Правило Veto для всех команд на МГУ270.** Для фильтров `ps -u`, `squeue -u`
+и `lfs quota -u` брать числовой UID текущего сеанса (`id -u` / `os.geteuid()`),
+не имя, `$USER` или число из имени. `pr0201` остаётся проверкой разрешённого
+логина (`id -un`) и частью закреплённых путей. Реальный и эффективный UID должны
+совпадать и быть ненулевыми. При ошибке любой пробы, диагностике в stderr или
+отсутствии PID самого launcher в списке `ps` — стоп, не считать ресурсы свободными.
+Регрессия: `python -B -m unittest -v scripts.drivememdyn.veto.test_launch_v1`.
+
+**Не повторять старую команду `bf39678`**: на первой проверке `ps` не распознал
+имя, до подтверждения и `srun`. Блок ниже применим только после подтверждённой
+публикации исправления `8013383` и согласования следующей попытки с оператором.
 Только оператор в согласованное свободное окно. Этот блок **заменяет** передачу
 через `launch_v1.py --emit`, а не даёт вторую попытку. Если ранее подтверждали
 запуск, оставили первый блок в ожидании или не уверены в его статусе — стоп.
@@ -127,7 +138,7 @@ print("VETO PREFLIGHT OK sha256=8 exports_metadata=1180 export_bytes=", total)
 
 Вставить целиком в интерактивный Bash `pr0201@slurm-master01`. До подтверждения
 не создаёт файлов проекта. Из GitHub в память читаются четыре файла точной
-ревизии `bf39678` без токена, клонирования или изменения рабочих копий. Сначала
+ревизии `8013383` без токена, клонирования или изменения рабочих копий. Сначала
 проверяется SHA256 `launch_v1.py`, затем по его таблице — `solution_space.py`,
 `id_coverage.py` (оба неизменны с `80e4fa7`) и `cpu_v1.py`. Вызывается исходный
 `launch`, а не локальный генератор `emit`. `VETO SOURCE OK` означает только
@@ -141,7 +152,7 @@ unset SSLKEYLOGFILE
 [[ -t 0 && $(id -un)@$(hostname -s) == pr0201@slurm-master01 && -z ${SLURM_JOB_ID:-} ]] || { echo "VETO STOP: use login TTY"; exit 1; }
 /usr/bin/python3 -IBS -c '
 import base64, hashlib, http.client
-rev="bf3967836c0860091891cef7643e01a7e66f3e3d"
+rev="801338345f0c455040c86e722cac3bdaace8c9fa"
 d="scripts/drivememdyn/veto/"
 h=http.client.HTTPSConnection("api.github.com",timeout=15)
 def get(path,pin):
@@ -154,7 +165,7 @@ def get(path,pin):
     return b
 m={"__name__":"veto_v1"}
 try:
-    exec(get(d+"launch_v1.py","a2b0206fcb58420bc94afd10bc6c8009f89fdc43bceb659d884dd695726d1c92"),m)
+    exec(get(d+"launch_v1.py","108e569ee2c57d4b01dd1457200eddde4fc14b10d9c50db566db07d9d48c1893"),m)
     data={}
     for name,pin in m["FILES"].items():
         b=get(d+name if name=="cpu_v1.py" else name,pin)
