@@ -62,6 +62,37 @@ def inspect_locks():
                     raise SystemExit("VETO STOP: busy/unavailable " + path.name) from None
 
 
+def user_checks():
+    # Login identity is checked separately. Name lookup by ps failed on MSU270
+    # even after id -un succeeded; never use a login name or $USER as a selector.
+    uid = os.geteuid()
+    need(uid == os.getuid() and uid > 0, "expected matching non-root real and effective UID")
+    user = str(uid)
+
+    def query(*cmd):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        except OSError as exc:
+            raise SystemExit(f"VETO STOP: {cmd[0]} UID probe errno={exc.errno}") from None
+        # A diagnostic on stderr is not evidence that the queue is empty.
+        need(p.returncode == 0 and not p.stderr.strip(),
+             f"{cmd[0]} UID probe exit={p.returncode} stderr={bool(p.stderr.strip())}")
+        return p.stdout
+
+    free = quota(query("lfs", "quota", "-u", user, "/scratch"))
+    # Show process names, not command lines or private paths. Only the operator
+    # can account for other hosts, reservations and non-cooperating writers.
+    procs = query("ps", "-u", user, "-o", "pid=,comm=")
+    own = str(os.getpid())
+    need(any(s.split()[:1] == [own] for s in procs.splitlines()), "ps did not find launcher PID")
+    transfers = {"rsync", "sftp-server", "scp", "rclone", "wget", "curl", "cp", "tar"}
+    need(not any(s.split()[-1] in transfers for s in procs.splitlines() if s.strip()),
+         "possible unscheduled transfer on login")
+    jobs = query("squeue", "-h", "-u", user, "-o", "%i %T")
+    need(not jobs.strip(), "account jobs pending/active: " + jobs.strip())
+    return free, procs
+
+
 def admission():
     need(RT.resolve(strict=True) == RT and os.access(PYTHON, os.X_OK), "runtime")
     need(not os.path.lexists(OUT), "one-shot directory already exists; no retry")
@@ -72,16 +103,7 @@ def admission():
     inspect_locks()
     fs = os.statvfs(RT)
     need(fs.f_bavail * fs.f_frsize >= (64 << 20) and fs.f_favail >= 64, "filesystem reserve")
-    free = quota(subprocess.check_output(["lfs", "quota", "-u", "pr0201", "/scratch"], text=True))
-    # Show process names, not command lines or private paths. Only the operator
-    # can account for other hosts, reservations and non-cooperating writers.
-    procs = subprocess.check_output(["ps", "-u", "pr0201", "-o", "pid=,comm="], text=True)
-    need(procs.strip(), "unknown login processes")
-    transfers = {"rsync", "sftp-server", "scp", "rclone", "wget", "curl", "cp", "tar"}
-    need(not any(s.split()[-1] in transfers for s in procs.splitlines() if s.strip()),
-         "possible unscheduled transfer on login")
-    jobs = subprocess.check_output(["squeue", "-h", "-u", "pr0201", "-o", "%i %T"], text=True)
-    need(not jobs.strip(), "account jobs pending/active: " + jobs.strip())
+    free, procs = user_checks()
     print("VETO quota soft free KiB:", free, "queue empty; existing project lock probes OK")
     return procs
 
