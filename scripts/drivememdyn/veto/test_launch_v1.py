@@ -60,8 +60,8 @@ class UserChecks(unittest.TestCase):
             ("ps", (0, " 412 python3\n 414 rsync\n", ""), "transfer"),
             ("squeue", (0, "", "invalid user"), "squeue UID probe"),
             ("squeue", (0, "123 RUNNING\n", ""), "unknown squeue"),
-            ("squeue", (0, "123 RUNNING veto-pair\n", ""), "duplicate Veto"),
-            ("squeue", (0, "123 PENDING other\n124 PENDING veto-pair\n", ""), "duplicate Veto"),
+            ("squeue", (0, "123 RUNNING veto-risk\n", ""), "duplicate Veto"),
+            ("squeue", (0, "123 PENDING other\n124 PENDING veto-risk\n", ""), "duplicate Veto"),
             ("lfs", (1, "", ""), "lfs UID probe"),
         ):
             with self.subTest(reason=reason), patch.dict(self.outputs, {tool: reply}):
@@ -70,6 +70,39 @@ class UserChecks(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_reference_checks_both_arms_by_component_before_claim(self):
+        tmp = tempfile.TemporaryDirectory(dir=".")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        path = root / "veto-v1-pair-once01" / "result.json"
+        path.parent.mkdir()
+        arms = {arm: dict(warnings=3., safety=dict(red=dict(drops=1.), ttc=dict(drops=0.)))
+                for arm in ("current", "uniform_matched")}
+        expected = launch.sha(json.dumps(arms, sort_keys=True).encode())
+        totals = {k: dict(v, net_pp_all=2., net_pp_supported=3.) for k, v in arms.items()}
+        sizes = dict(export_bytes=789, score_bytes=123)
+        result = dict(execution=dict(job="382944", launch_sha256=launch.PAIR_LAUNCH, launch=dict(inputs=sizes)),
+                      transfer=dict(schema="veto-pair-transfer-v1", all_centers=totals, by_prefix={"private": {}}))
+        raw = json.dumps(result).encode()
+        with patch.multiple(launch, RT=root, PAIR_RESULT=launch.sha(raw), PAIR_AUDIT=expected):
+            with self.assertRaisesRegex(SystemExit, "unavailable"):
+                launch.check_pair_receipt()
+            path.write_bytes(raw)
+            with patch("sys.stdout", new_callable=io.StringIO) as log:
+                self.assertEqual(launch.check_pair_receipt(), sizes)
+                self.assertNotIn("private", log.getvalue())
+            self.assertEqual(path.read_bytes(), raw)
+            path.write_bytes(raw + b" ")
+            with self.assertRaisesRegex(SystemExit, "result SHA"):
+                launch.check_pair_receipt()
+            for entry in arms.values():
+                with patch.dict(entry["safety"], red=dict(drops=0.), ttc=dict(drops=1.)):
+                    changed = json.dumps(result).encode()
+                    path.write_bytes(changed)
+                    with patch.object(launch, "PAIR_RESULT", launch.sha(changed)):
+                        with self.assertRaisesRegex(SystemExit, "audit constants"):
+                            launch.check_pair_receipt()
+
     def test_pins_and_metadata_only(self):
         tmp = tempfile.TemporaryDirectory(dir=".")
         self.addCleanup(tmp.cleanup)
@@ -122,11 +155,12 @@ class BatchTests(unittest.TestCase):
             p = Path(launch.__file__).parent / name if name == "cpu_v1.py" else Path(name)
             self.payload[name] = base64.b64encode(p.read_bytes().replace(b"\r\n", b"\n")).decode()
         self.submit_result = subprocess.CompletedProcess([], 0, "54321;cluster\n")
-        self.accounting = "54321|veto-pair|COMPLETED|0:0|00:00:07\n"
+        self.accounting = "54321|veto-risk|COMPLETED|0:0|00:00:07\n"
         self.submissions = []
         self.cpu = []
         self.cpu_exit = 0
         self.storage = Mock()
+        self.reference = Mock(return_value=dict(score_bytes=12345, export_bytes=67890))
         self.metadata = Mock(return_value=dict(score_bytes=12345, export_bytes=67890))
         self.probes = Mock(return_value=(70000, "123 python3\n124 ps\n"))
         fake_os = SimpleNamespace(umask=lambda _: None, fsync=os.fsync, path=os.path, environ=self.env,
@@ -136,6 +170,7 @@ class BatchTests(unittest.TestCase):
                                    PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL)
         mocks = patch.multiple(launch, OUT=self.out, os=fake_os, subprocess=fake_cli,
                                storage_checks=self.storage, user_checks=self.probes, input_metadata=self.metadata,
+                               check_pair_receipt=self.reference,
                                user_id=lambda: "87654", __file__=str(self.out / "launch_v1.py"))
         mocks.start()
         self.addCleanup(mocks.stop)
@@ -163,35 +198,40 @@ class BatchTests(unittest.TestCase):
         def module(name):
             return SimpleNamespace(__name__=name, __file__=str(self.out / (name.replace(".", "/") + ".py")))
 
-        fake = module("scripts.drivememdyn.veto.pair_bank")
+        fake = module("scripts.drivememdyn.veto.risk_transfer")
+        fake.bank = module("scripts.drivememdyn.veto.pair_bank")
         fake.ids = module("scripts.drivememdyn.veto.id_coverage")
         fake.pair = module("scripts.drivememdyn.veto.pair_transfer")
         fake.s1 = module("scripts.drivememdyn.solution_space")
         fake.ids.np = SimpleNamespace(__version__="stub")
-        group = dict(supported=19, current=dict(warnings=0, helped=0, harmed=0, good_changed=0,
-                                               any_safety_drop=0, net_pp_all=0),
-                     uniform_matched=dict(net_pp_all=0), excess_pp_all=0)
+        group = dict(supported=19, target_flags=1, risk=[[1, 1], [.5, .5]], D=[[0, 0], [0, 0]],
+                     omit_risk=dict(current_count=28, matched_count=14, donors_disagree=28,
+                                    vs_baseline=18/19, excess=0, status="not_better_than_both"),
+                     omit_D=dict(current_count=0, matched_count=0, donors_disagree=0,
+                                 vs_baseline=None, excess=None, status="undefined"))
         groups = {f"private-{i}": dict(group, centers=40 if i else 60) for i in range(29)}
-        omit = {k: dict(centers=1180-g["centers"], supported=532, current_pp_all=0, excess_pp_all=0)
-                for k, g in groups.items()}
         fake.diagnose = lambda: dict(
-            schema="veto-pair-transfer-v1", score_bytes=12345, score_files=1180, directed_pairs=638204,
+            schema="veto-risk-transfer-v1", score_bytes=12345, score_files=1180, directed_pairs=638204,
             a97_marker=launch.MARKERS[launch.A97], a97_index=launch.INDEX, h11_marker=launch.MARKERS[launch.H11],
-            rules=dict(good_baseline_pdm_gte=.95), cohorts=dict(legacy=14, fixed=1166, good=716),
-            decision=dict(signal="no_donor_contrast"), all_centers=dict(centers=1180, supported=551),
-            by_prefix=groups, without_target_prefix=omit)
+            rules=dict(good_baseline_pdm_gte=.95, flag_any_lt=1, class_priority=["D", "G", "L"]),
+            cohorts=dict(legacy=14, fixed=1166, good=716), parity_job=382944,
+            centers=1180, supported=551, good_supported=378, target_second_better=116, target_ties=294,
+            decision=dict(risk="not_better_than_both", danger_swap="undefined", danger_swap_zero_budgets_met=True),
+            risk=dict(target_flags=29, precision=dict(current_count=29, matched_count=14.5)),
+            classes=dict(D=dict(equal_pp_all=dict(current_count=0, matched_count=0)), G={}, L={}),
+            by_prefix=groups)
         system = SimpleNamespace(argv=cmd[2:], executable=cmd[0], version="stub", path=[])
-        with patch.object(veto, "pair_bank", fake, create=True), patch.multiple(
+        with patch.object(veto, "risk_transfer", fake, create=True), patch.multiple(
                 cpu_v1, __file__=cmd[2], os=launch.os, sys=system, platform=SimpleNamespace(node=lambda: self.host)):
             cpu_v1.main()
 
-    def submit(self, answer="VETO-PAIR-ONCE"):
+    def submit(self, answer="VETO-RISK-ONCE"):
         with patch("builtins.open", return_value=io.StringIO(answer + "\n")):
             launch.launch("a" * 40, self.payload, self.source)
 
     def allocate(self):
         with patch.object(self, "host", "compute"), patch.object(Path, "cwd", return_value=self.out), patch.dict(
-                self.env, SLURM_JOB_NAME="veto-pair", SLURM_JOB_ID="54321", SLURM_NNODES="1", SLURM_NTASKS="1",
+                self.env, SLURM_JOB_NAME="veto-risk", SLURM_JOB_ID="54321", SLURM_NNODES="1", SLURM_NTASKS="1",
                 SLURM_CPUS_PER_TASK="1", SLURM_MEM_PER_NODE="2048"):
             with (self.out / "veto-54321.log").open("a") as log, patch("sys.stdout", log):
                 launch.run_batch(self.submissions[0][1].split("--batch ")[1].strip())
@@ -204,13 +244,14 @@ class BatchTests(unittest.TestCase):
     def test_queue_then_allocate_once(self):
         self.submit()
         self.assertEqual(self.probes.call_count, 2)
+        self.reference.assert_called_once_with()
         self.metadata.assert_called_once_with()
-        self.assertEqual(self.out.name, "veto-v1-pair-once01")
+        self.assertEqual(self.out.name, "veto-v1-risk-once01")
         self.assertFalse(self.cpu or (self.out / "completed.json").exists())
         self.assertEqual(len(self.submissions), 1)
         cmd, script = self.submissions[0]
         self.assertTrue({"--parsable", "--no-requeue", "--cpus-per-task=1", "--mem=2048",
-                         "--ntasks=1", "--nodes=1", "--time=00:10:00", "--job-name=veto-pair"} <= set(cmd))
+                         "--ntasks=1", "--nodes=1", "--time=00:10:00", "--job-name=veto-risk"} <= set(cmd))
         self.assertFalse(any(x.startswith(("--immediate", "--wait", "--gres", "--gpus")) for x in cmd))
         self.assertFalse({"SBATCH_WAIT", "SRUN_IMMEDIATE"} & self.env.keys())
         self.assertIn(launch.sha(self.source), script)
@@ -227,11 +268,14 @@ class BatchTests(unittest.TestCase):
         report = self.report()
         self.assertIn("VETO COMPLETE job=54321 sha256=" + done["sha256"], report)
         self.assertIn("VETO_LAUNCH_SHA256=" + receipt["launch_sha256"], report)
-        self.assertEqual(report.splitlines().count("P 40 19 0 0 0 0 0 0 0 0 0 0"), 28)
-        self.assertIn("P 60 19 0 0 0 0 0 0 0 0 0 0", report)
-        self.assertIn("VETO_PAIR ", report)
-        self.assertIn("no_donor_contrast", report)
-        self.assertNotIn("VETO_TOTALS", (self.out / "veto-54321.log").read_text())
+        suffix = f" 19 1 1 1 0.5 0.5 0 0 0 0 28 {18/19} 0 not_better_than_both 0 NA NA undefined"
+        self.assertEqual(report.splitlines().count("P 40" + suffix), 28)
+        self.assertEqual(report.splitlines().count("P 60" + suffix), 1)
+        self.assertIn("VETO_META ", report)
+        self.assertIn("VETO_RISK ", report)
+        self.assertEqual([s.split()[1] for s in report.splitlines() if s.startswith("VETO_CLASS ")],
+                         ["D", "G", "L"])
+        self.assertNotIn("VETO_RISK", (self.out / "veto-54321.log").read_text())
         self.assertNotIn("private-", report)
         with self.assertRaisesRegex(SystemExit, "existing CPU attempt"):
             self.allocate()
@@ -242,16 +286,23 @@ class BatchTests(unittest.TestCase):
             self.submit("")
         with self.assertRaisesRegex(SystemExit, "not confirmed"):
             self.submit("VETO-ONCE")  # old confirmation is never valid
+        with self.assertRaisesRegex(SystemExit, "not confirmed"):
+            self.submit("VETO-PAIR-ONCE")
         self.probes.side_effect = [(70000, "123 python3\n"), SystemExit("duplicate Veto job")]
         with self.assertRaisesRegex(SystemExit, "duplicate Veto"):
             self.submit()
         self.assertFalse(self.out.exists() or self.submissions)
 
     def test_gate_metadata_and_new_sources(self):
-        for name in ("pair_transfer.py", "pair_bank.py"):
-            with patch.dict(self.payload, {"scripts/drivememdyn/veto/" + name: ""}):
+        for name in launch.FILES:
+            with patch.dict(self.payload, {name: ""}):
                 with self.assertRaisesRegex(SystemExit, "damaged source payload"):
                     self.submit()
+        self.reference.side_effect = SystemExit("382944 audit constants")
+        with self.assertRaisesRegex(SystemExit, "382944 audit constants"):
+            self.submit()
+        self.metadata.assert_not_called()
+        self.reference.side_effect = None
         self.metadata.side_effect = SystemExit("score unavailable")
         with self.assertRaisesRegex(SystemExit, "score unavailable"):
             self.submit()
@@ -259,6 +310,10 @@ class BatchTests(unittest.TestCase):
 
     def test_reject_score_size_drift(self):
         self.metadata.return_value["score_bytes"] += 1
+        with self.assertRaisesRegex(SystemExit, "sizes differ"):
+            self.submit()
+        self.assertFalse(self.out.exists() or self.submissions)
+        self.reference.return_value["score_bytes"] += 1  # now simulate a change after the queue wait
         self.submit()
         with self.assertRaisesRegex(RuntimeError, "score size changed"):
             self.allocate()
@@ -269,9 +324,12 @@ class BatchTests(unittest.TestCase):
         self.allocate()
         r = json.loads((self.out / "result.json").read_bytes())
         t = r["transfer"]
-        for obj, change in ((t, dict(score_files=1179)), (t["all_centers"], dict(supported=550)),
+        g = t["by_prefix"]["private-0"]
+        for obj, change in ((t, dict(score_files=1179)), (t, dict(supported=550)), (t, dict(classes={})),
                             (t, dict(by_prefix={})), (t["rules"], dict(good_baseline_pdm_gte=.9)),
-                            (t["without_target_prefix"]["private-0"], dict(supported=531))):
+                            (t, dict(parity_job=382737)), (t["rules"], dict(flag_any_lt=.5)),
+                            (g, dict(target_flags=0)), (g["omit_risk"], dict(matched_count=13)),
+                            (g["omit_D"], dict(current_count=1))):
             with patch.dict(obj, change), self.assertRaisesRegex(SystemExit, "scope"):
                 launch.aggregate_lines(r)
 
@@ -314,11 +372,11 @@ class BatchTests(unittest.TestCase):
     def test_accounting_before_reading_result(self):
         self.submit_result.stdout = "54321\n"
         self.submit()
-        self.accounting = "54321|veto-pair|PENDING|0:0|00:00:00\n"
+        self.accounting = "54321|veto-risk|PENDING|0:0|00:00:00\n"
         self.assertIn("NOT FINISHED", self.report())
-        for row in ("", "123|veto-pair|COMPLETED|0:0|00:00:07", "54321|veto-v1|COMPLETED|0:0|00:00:07",
-                    self.accounting * 2, "54321|veto-pair|FAILED|0:0|00:00:07",
-                    "54321|veto-pair|COMPLETED|1:0|00:00:07"):
+        for row in ("", "123|veto-risk|COMPLETED|0:0|00:00:07", "54321|veto-pair|COMPLETED|0:0|00:00:07",
+                    self.accounting * 2, "54321|veto-risk|FAILED|0:0|00:00:07",
+                    "54321|veto-risk|COMPLETED|1:0|00:00:07"):
             self.accounting = row
             with self.subTest(row=row), self.assertRaisesRegex(SystemExit, "do not resubmit"):
                 self.report()

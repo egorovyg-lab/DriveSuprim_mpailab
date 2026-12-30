@@ -1,4 +1,4 @@
-"""One operator-confirmed Top-1/2 job. Local --emit only prints the login command."""
+"""One operator-confirmed risk-transfer job. Local --emit only prints the login command."""
 import base64
 import hashlib
 import json
@@ -10,19 +10,24 @@ import sys
 import time
 
 
-REV = "eb6a36b1acee8772b78573945b8063a89d832ad0"
+REV = "ed61118f99ba28dc0763dad6c219d5cd8c05bfbb"
 BASE = Path("/scratch/pr0201/drivememdyn")
 RT = BASE / "runtime"
-OUT = RT / "veto-v1-pair-once01"
+OUT = RT / "veto-v1-risk-once01"
 PYTHON = RT / "envs/drivesuprim39/bin/python"
-JOB_NAME = "veto-pair"
+JOB_NAME = "veto-risk"
 FILES = {
     "scripts/drivememdyn/solution_space.py": "b70483651b5510f375a9ca90e4625687283c7a10d85cdb39e80696635cd40839",
     "scripts/drivememdyn/veto/id_coverage.py": "be88da96e116363af2fac2e339e9d62435303a8964942db1b5e2e141677b45e3",
-    "scripts/drivememdyn/veto/pair_transfer.py": "c343ba2a570251263caa1ec48226674f2ca382f2ed95e026eb0df68d5a2009f0",
-    "scripts/drivememdyn/veto/pair_bank.py": "8ae12ab19cab0eeaaa3a1d4c6e664e518962791cee0cf6e92b38961aaf0f0e91",
-    "cpu_v1.py": "b6d0894ef9976257b99aa343dae0e6152181acb81d7dd1e01b4e0873f077f9f0",
+    "scripts/drivememdyn/veto/pair_transfer.py": "4628016539d28646ab7ba28e5b00c73fff79ee8c08efa3d6daf995858791abec",
+    "scripts/drivememdyn/veto/pair_bank.py": "5daee3291850b6be9321573ffc14ce4223de02ee37bd001a1592b92c28cb44e9",
+    "scripts/drivememdyn/veto/risk_transfer.py": "866f2076ade7942435a31198858661307c1bec16ef64763adafb0b6266ad4c4d",
+    "cpu_v1.py": "040550cbc00bd1617b6ac6a7f8984bf5f3c4aea691edffc95e3eb1a96d89a593",
 }
+PAIR_RESULT = "fdad8541aafe25bb9251c45d08f011dc8f8f37a36cc123ac11b7905d4541858d"
+PAIR_LAUNCH = "66bd6fb4dd51fe76af87c18ae6804ab05cbc3c93b7bc1a6aad95a1554250bb3c"
+# Expected from risk_transfer._PAIR and _SAFETY at REV, keyed by component name.
+PAIR_AUDIT = "a11130377ea79b860058261b18594ce4ad82432227f82fdbbf10a39da11e48d3"
 A97 = "a9-consolidated-TyZ0T4q4"
 H11 = "h1-rank-audit-367493.Kyh8bfro"
 INDEX = "70b141b4bbafea2e8d204316a4f140f1b4bd335b641692123945a7e5e67ec4cd"
@@ -127,6 +132,28 @@ def admission():
     return procs
 
 
+def check_pair_receipt():
+    """Compare the reviewed reference to the original Veto result before spending the attempt."""
+    path = RT / "veto-v1-pair-once01" / "result.json"
+    need(path.resolve() == path and path.is_file() and 0 < path.stat().st_size <= 1 << 20,
+         "382944 receipt unavailable")
+    raw = path.read_bytes()
+    need(sha(raw) == PAIR_RESULT, "382944 result SHA")
+    result = json.loads(raw)
+    info, t = result["execution"], result["transfer"]
+    need(info["job"] == "382944" and info["launch_sha256"] == PAIR_LAUNCH
+         and t["schema"] == "veto-pair-transfer-v1", "382944 identity")
+    # Both original arms used floats for all 31 entries, including integer counts.
+    # Exclude only the two derived means. No individual or group records are staged.
+    arms = {arm: {k: v for k, v in t["all_centers"][arm].items()
+                  if k not in ("net_pp_all", "net_pp_supported")}
+            for arm in ("current", "uniform_matched")}
+    need(sha(json.dumps(arms, sort_keys=True, allow_nan=False).encode()) == PAIR_AUDIT,
+         "382944 audit constants")
+    print("VETO REFERENCE OK job=382944 sha256=" + PAIR_RESULT)
+    return info["launch"]["inputs"]
+
+
 def input_metadata():
     """Before any claim: verify eight pins, stat only the indexed export/score records."""
     left = 64 << 20
@@ -200,14 +227,16 @@ def launch(release, payload, source):
         if k.startswith(("SRUN_", "SQUEUE_", "SBATCH_")) or (k.startswith("SLURM_") and k != "SLURM_CONF"):
             del os.environ[k]
     procs = admission()
+    previous_sizes = check_pair_receipt()
     inputs = input_metadata()
+    need(inputs == previous_sizes, "indexed file sizes differ from 382944")
     print("Login processes (inspect locally):\n" + procs)
     print("Check ALL hosts and reservations: no writes to pinned inputs including scores, Python or Veto output.")
-    print("One paired Veto job: 1 CPU, 2 GiB, 10 min after allocation. No automatic retry.")
-    print("Only if safe through completion, type VETO-PAIR-ONCE within 90 s; otherwise Enter:", flush=True)
+    print("One Veto risk job: 1 CPU, 2 GiB, 10 min after allocation. No automatic retry.")
+    print("Only if safe through completion, type VETO-RISK-ONCE within 90 s; otherwise Enter:", flush=True)
     start = time.monotonic()
     with open("/dev/tty", "r") as tty:
-        need(tty.readline().strip() == "VETO-PAIR-ONCE" and time.monotonic()-start < 90, "not confirmed")
+        need(tty.readline().strip() == "VETO-RISK-ONCE" and time.monotonic()-start < 90, "not confirmed")
     again = admission()
     previous = {s.strip() for s in procs.splitlines()}
     need(all(s.strip() in previous or s.split()[-1] == "ps" for s in again.splitlines() if s.strip()),
@@ -226,7 +255,8 @@ def launch(release, payload, source):
            "--chdir=" + str(OUT), "--output=" + str(OUT / "veto-%j.log"), "--open-mode=append"]
     manifest = dict(code_revision=REV, release=release, files={n: sha(b) for n, b in data.items()},
                     sbatch=cmd, command_before_pin=cpu_command(), uid=user_id(),
-                    dirty_tracked=False, operator_confirmed=True, markers=MARKERS, inputs=inputs)
+                    dirty_tracked=False, operator_confirmed=True, markers=MARKERS, inputs=inputs,
+                    reference_sha256=PAIR_RESULT, audit_sha256=PAIR_AUDIT)
     raw = json.dumps(manifest, sort_keys=True).encode()
     store("launch.json", raw)
     pin = sha(raw)
@@ -287,32 +317,47 @@ def run_batch(pin):
 
 def aggregate_lines(result):
     """Release aggregate numbers only. The private prefix keys order the anonymous rows."""
-    t = result["transfer"]
-    a = t["all_centers"]
-    groups, omitted = t["by_prefix"], t["without_target_prefix"]
-    info = result["execution"]
-    need(t["schema"] == "veto-pair-transfer-v1" and t["directed_pairs"] == 638204
+    t, info = result["transfer"], result["execution"]
+    need(t["schema"] == "veto-risk-transfer-v1" and t["parity_job"] == 382944
+         and t["directed_pairs"] == 638204
          and t["a97_marker"] == MARKERS[A97] and t["a97_index"] == INDEX and t["h11_marker"] == MARKERS[H11]
          and t["score_bytes"] == info["launch"]["inputs"]["score_bytes"] and t["score_files"] == 1180
          and t["cohorts"] == dict(legacy=14, fixed=1166, good=716)
-         and a["centers"] == 1180 and a["supported"] == 551 and t["rules"]["good_baseline_pdm_gte"] == .95
-         and len(groups) == 29 and set(groups) == set(omitted)
-         and all(sum(g[k] for g in groups.values()) == a[k] for k in ("centers", "supported")),
-         "pair result scope")
-    meta = {k: t[k] for k in ("cohorts", "score_bytes", "score_files", "rules", "decision")}
+         and t["centers"] == 1180 and t["supported"] == 551 and t["good_supported"] == 378
+         and t["target_second_better"] == 116 and t["target_ties"] == 294
+         and t["rules"]["good_baseline_pdm_gte"] == .95 and t["rules"]["flag_any_lt"] == 1
+         and t["rules"]["class_priority"] == ["D", "G", "L"] and set(t["classes"]) == {"D", "G", "L"},
+         "risk result scope")
+    groups, risk, classes = t["by_prefix"], t["risk"], t["classes"]
+    need(len(groups) == 29 and all(sum(g[k] for g in groups.values()) == t[k] for k in ("centers", "supported"))
+         and sum(g["target_flags"] for g in groups.values()) == risk["target_flags"]
+         and all(0 <= g["target_flags"] <= g["supported"] <= g["centers"] for g in groups.values()),
+         "risk group scope")
+
+    def compact(data):
+        return json.dumps(data, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+    meta = {k: t[k] for k in ("schema", "parity_job", "cohorts", "score_bytes", "score_files", "rules",
+                              "centers", "supported", "good_supported", "target_second_better", "target_ties",
+                              "decision")}
     meta.update(python=info["python"].split()[0], numpy=info["numpy"])
-    lines = ["VETO_PAIR " + json.dumps(meta, sort_keys=True, allow_nan=False),
-             "VETO_TOTALS " + json.dumps(a, sort_keys=True, allow_nan=False),
-             "VETO_PREFIX columns: n supported warnings helped harmed good_changed safety_drop "
-             "current_pp matched_pp excess_pp omit_current_pp omit_excess_pp"]
-    for key, g in sorted(groups.items()):
-        c, o = g["current"], omitted[key]
-        need(all(g[k] + o[k] == a[k] for k in ("centers", "supported")), "omission scope")
-        values = [g["centers"], g["supported"], c["warnings"], c["helped"], c["harmed"],
-                  c["good_changed"], c["any_safety_drop"], c["net_pp_all"],
-                  g["uniform_matched"]["net_pp_all"], g["excess_pp_all"],
-                  o["current_pp_all"], o["excess_pp_all"]]
-        lines.append("P " + " ".join(map(str, values)))
+    lines = ["VETO_META " + compact(meta), "VETO_RISK " + compact(risk)]
+    lines.extend("VETO_CLASS " + c + " " + compact(classes[c]) for c in ("D", "G", "L"))
+    lines.append("VETO_PREFIX columns: n supported target_flags risk_C tp_C risk_U tp_U "
+                 "D_C sum_C_pp D_U sum_U_pp omit_risk_disagree omit_risk_vs_base omit_risk_excess "
+                 "omit_risk_status omit_D_disagree omit_D_pp omit_D_excess_pp omit_D_status")
+    for _, g in sorted(groups.items()):
+        values = [g["centers"], g["supported"], g["target_flags"]]
+        omissions = []
+        for event, total in (("risk", risk["precision"]), ("D", classes["D"]["equal_pp_all"])):
+            (c, x), (u, y) = g[event]
+            o = g["omit_" + event]
+            need(c + o["current_count"] == total["current_count"]
+                 and abs(u + o["matched_count"] - total["matched_count"]) < 1e-9,
+                 "omission count scope")
+            values.extend((c, x, u, y))
+            omissions.extend((o["donors_disagree"], o["vs_baseline"], o["excess"], o["status"]))
+        lines.append("P " + " ".join("NA" if v is None else str(v) for v in values + omissions))
     return lines
 
 
@@ -326,6 +371,7 @@ def report():
     manifest = json.loads(raw)
     need(job.isascii() and job.isdecimal() and int(job) > 0 and manifest["uid"] == user_id()
          and receipt["launch_sha256"] == sha(raw) and manifest["code_revision"] == REV
+         and manifest["reference_sha256"] == PAIR_RESULT and manifest["audit_sha256"] == PAIR_AUDIT
          and manifest["markers"] == MARKERS and manifest["files"] == {
              **FILES, "scripts/__init__.py": sha(b""), "launch_v1.py": sha(Path(__file__).read_bytes())},
          "receipt binding")

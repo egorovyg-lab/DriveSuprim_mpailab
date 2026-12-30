@@ -1,4 +1,4 @@
-"""One private CPU allocation for the fixed, reviewed pair diagnostic."""
+"""One private CPU allocation for the risk-transfer diagnostic."""
 import hashlib
 import json
 import os
@@ -26,8 +26,8 @@ def main():
             "expected one CPU task, 2048 MiB, no GPU")
     env["CUDA_VISIBLE_DEVICES"] = ""
     out = Path.cwd()
-    require(out == Path(__file__).resolve().parent and out.name == "veto-v1-pair-once01"
-            and env["SLURM_JOB_NAME"] == "veto-pair",
+    require(out == Path(__file__).resolve().parent and out.name == "veto-v1-risk-once01"
+            and env["SLURM_JOB_NAME"] == "veto-risk",
             "unexpected output")
     meta = (out / "launch.json").read_bytes()
     require(hashlib.sha256(meta).hexdigest() == sys.argv[1], "launch pin")
@@ -41,8 +41,8 @@ def main():
         f.write(job + "\n")
     print("VETO_JOB=" + job, flush=True)
     sys.path.insert(0, str(out))
-    from scripts.drivememdyn.veto import pair_bank as v
-    for mod in (v, v.ids, v.pair, v.s1):
+    from scripts.drivememdyn.veto import risk_transfer as v
+    for mod in (v, v.bank, v.ids, v.pair, v.s1):
         require(Path(mod.__file__).resolve() == out / (mod.__name__.replace(".", "/") + ".py"),
                 "foreign import")
     result = v.diagnose()
@@ -50,7 +50,7 @@ def main():
     info = dict(job=job, host=platform.node(), python=sys.version, executable=sys.executable,
                 numpy=v.ids.np.__version__, launch_sha256=sys.argv[1], launch=manifest,
                 cpus=1, gpu=False, scoring=False, inference=False, query_authorized=False,
-                seed=None, selection="fixed Top-1/2; first Current 50/50 vs matched uniform; no backfill",
+                seed=None, selection="fixed Top-1 risk and Top-2 swaps; first Current 50/50 vs matched; no backfill",
                 elapsed_before_save_s=time.monotonic()-start)
     raw = json.dumps(dict(execution=info, transfer=result), allow_nan=False, sort_keys=True).encode()
     require(len(raw) <= 1 << 20, "result size")
