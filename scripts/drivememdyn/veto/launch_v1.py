@@ -1,4 +1,4 @@
-"""Local --emit only prints an operator command. No SSH, publication or server checkout."""
+"""One operator-confirmed batch job. Local --emit only prints the login command."""
 import base64
 import hashlib
 import json
@@ -15,6 +15,7 @@ BASE = Path("/scratch/pr0201/drivememdyn")
 RT = BASE / "runtime"
 OUT = RT / "veto-v1-80e4fa7-once01"
 PYTHON = RT / "envs/drivesuprim39/bin/python"
+JOB_NAME = "veto-v1"
 FILES = {
     "scripts/drivememdyn/solution_space.py": "b70483651b5510f375a9ca90e4625687283c7a10d85cdb39e80696635cd40839",
     "scripts/drivememdyn/veto/id_coverage.py": "be88da96e116363af2fac2e339e9d62435303a8964942db1b5e2e141677b45e3",
@@ -62,23 +63,27 @@ def inspect_locks():
                     raise SystemExit("VETO STOP: busy/unavailable " + path.name) from None
 
 
-def user_checks():
+def user_id():
     # Login identity is checked separately. Name lookup by ps failed on MSU270
     # even after id -un succeeded; never use a login name or $USER as a selector.
     uid = os.geteuid()
     need(uid == os.getuid() and uid > 0, "expected matching non-root real and effective UID")
-    user = str(uid)
+    return str(uid)
 
-    def query(*cmd):
-        try:
-            p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        except OSError as exc:
-            raise SystemExit(f"VETO STOP: {cmd[0]} UID probe errno={exc.errno}") from None
-        # A diagnostic on stderr is not evidence that the queue is empty.
-        need(p.returncode == 0 and not p.stderr.strip(),
-             f"{cmd[0]} UID probe exit={p.returncode} stderr={bool(p.stderr.strip())}")
-        return p.stdout
 
+def query(*cmd):
+    probe = "sacct" if cmd[0] == "sacct" else cmd[0] + " UID probe"
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        raise SystemExit(f"VETO STOP: {probe} errno={exc.errno}") from None
+    need(p.returncode == 0 and not p.stderr.strip(),
+         f"{probe} exit={p.returncode} stderr={bool(p.stderr.strip())}")
+    return p.stdout
+
+
+def user_checks():
+    user = user_id()
     free = quota(query("lfs", "quota", "-u", user, "/scratch"))
     # Show process names, not command lines or private paths. Only the operator
     # can account for other hosts, reservations and non-cooperating writers.
@@ -88,14 +93,18 @@ def user_checks():
     transfers = {"rsync", "sftp-server", "scp", "rclone", "wget", "curl", "cp", "tar"}
     need(not any(s.split()[-1] in transfers for s in procs.splitlines() if s.strip()),
          "possible unscheduled transfer on login")
-    jobs = query("squeue", "-h", "-u", user, "-o", "%i %T")
-    need(not jobs.strip(), "account jobs pending/active: " + jobs.strip())
+    jobs = query("squeue", "-h", "-u", user, "-o", "%i %T %j")
+    for row in jobs.splitlines():
+        fields = row.strip().split(None, 2)
+        need(len(fields) == 3 and fields[0][0].isdigit() and fields[1].isupper(),
+             "unknown squeue format")
+        need(fields[2] != JOB_NAME, "duplicate Veto job: " + fields[0])
+    print("VETO other Slurm jobs:", len(jobs.splitlines()), "(scheduling left to Slurm)")
     return free, procs
 
 
-def admission():
+def storage_checks():
     need(RT.resolve(strict=True) == RT and os.access(PYTHON, os.X_OK), "runtime")
-    need(not os.path.lexists(OUT), "one-shot directory already exists; no retry")
     for folder, pin in MARKERS.items():
         p = RT / folder / "verified.json"
         need(p.resolve(strict=True) == p and p.is_file() and p.stat().st_size < 65536
@@ -103,8 +112,13 @@ def admission():
     inspect_locks()
     fs = os.statvfs(RT)
     need(fs.f_bavail * fs.f_frsize >= (64 << 20) and fs.f_favail >= 64, "filesystem reserve")
+
+
+def admission():
+    need(not os.path.lexists(OUT), "one-shot directory already exists; no retry")
+    storage_checks()
     free, procs = user_checks()
-    print("VETO quota soft free KiB:", free, "queue empty; existing project lock probes OK")
+    print("VETO quota soft free KiB:", free, "no Veto duplicate; existing project lock probes OK")
     return procs
 
 
@@ -118,10 +132,14 @@ def store(name, data):
     need(p.read_bytes() == data, "readback " + name)
 
 
-def launch(release, payload):
+def check_login():
     need(subprocess.check_output(["id", "-un"], text=True).strip() == "pr0201"
          and os.uname().nodename.split(".")[0] == "slurm-master01"
          and not os.getenv("SLURM_JOB_ID"), "use pr0201 login shell")
+
+
+def launch(release, payload, source):
+    check_login()
     need(len(release) == 40 and all(c in "0123456789abcdef" for c in release), "release")
     data = {n: base64.b64decode("".join(payload[n].split()), validate=True) for n in FILES}
     need({n: sha(b) for n, b in data.items()} == FILES, "damaged source payload")
@@ -132,41 +150,134 @@ def launch(release, payload):
             del os.environ[k]
     procs = admission()
     print("Login processes (inspect locally):\n" + procs)
-    print("Inspect the list and ALL hosts: no project writers, locks or reserved jobs incl. MainResearchMVP.")
-    print("One Veto job: 1 CPU, 2 GiB, 10 min plus up to 60 s allocation wait.")
-    print("Only if the window is yours, type VETO-ONCE within 90 s; otherwise Enter:", flush=True)
+    print("Check ALL hosts and reservations: no writes to pinned inputs, Python environment or Veto output.")
+    print("One queued Veto job: 1 CPU, 2 GiB, 10 min after allocation. No automatic retry.")
+    print("Only if safe through completion, type VETO-ONCE within 90 s; otherwise Enter:", flush=True)
     start = time.monotonic()
     with open("/dev/tty", "r") as tty:
         need(tty.readline().strip() == "VETO-ONCE" and time.monotonic()-start < 90, "not confirmed")
     again = admission()
     previous = {s.strip() for s in procs.splitlines()}
     need(all(s.strip() in previous or s.split()[-1] == "ps" for s in again.splitlines() if s.strip()),
-         "new login process; check window")
-    OUT.mkdir(mode=0o700)  # fixed, exclusive claim before staging or a single srun
+         "new login process; check writers")
+    OUT.mkdir(mode=0o700)  # fixed, exclusive claim before staging or a single sbatch
     print("VETO_DIR=" + str(OUT), flush=True)
     data["scripts/__init__.py"] = b""
+    data["launch_v1.py"] = source
     for name, raw in data.items():
         store(name, raw)
     for k in ("OMP", "OPENBLAS", "MKL", "NUMEXPR", "VECLIB", "BLIS"):
         os.environ[k + "_NUM_THREADS"] = "1"
     os.environ.update(VECLIB_MAXIMUM_THREADS="1", CUDA_VISIBLE_DEVICES="", TMPDIR=str(OUT))
-    cmd = ["srun", "--immediate=60", "--partition=batch", "--job-name=veto-v1",
+    cmd = ["sbatch", "--parsable", "--no-requeue", "--partition=batch", "--job-name=" + JOB_NAME,
            "--nodes=1", "--ntasks=1", "--cpus-per-task=1", "--mem=2048", "--time=00:10:00",
-           str(PYTHON), "-IBu", str(OUT / "cpu_v1.py")]
+           "--chdir=" + str(OUT), "--output=" + str(OUT / "veto-%j.log"), "--open-mode=append"]
     manifest = dict(code_revision=REV, release=release, files={n: sha(b) for n, b in data.items()},
-                    command_before_pin=cmd,
-                    dirty_tracked=False, window_confirmed=True, markers=MARKERS)
+                    sbatch=cmd, command_before_pin=cpu_command(), uid=user_id(),
+                    dirty_tracked=False, operator_confirmed=True, markers=MARKERS)
     raw = json.dumps(manifest, sort_keys=True).encode()
     store("launch.json", raw)
-    rc = subprocess.run(cmd + [sha(raw)], cwd=OUT, stdin=subprocess.DEVNULL).returncode
-    print("VETO_SRUN_EXIT=" + str(rc), flush=True)
-    need(rc == 0, "srun; do not retry")
-    report = (OUT / "result.json").read_bytes()
-    info = json.loads(report)["execution"]
-    need(info["launch_sha256"] == sha(raw) and info["job"] == (OUT / "started").read_text().strip(),
+    pin = sha(raw)
+    print("VETO_LAUNCH_SHA256=" + pin, flush=True)
+    # Slurm receives the pins at submission, not from scratch after the queue wait.
+    script = ("#!/bin/bash\nset -euo pipefail\numask 077\nulimit -c 0\n"
+              f'echo "{sha(source)}  launch_v1.py" | sha256sum --check --status - || '
+              '{ echo "VETO STOP: launcher pin"; exit 1; }\n'
+              f'exec "{PYTHON}" -IBu ./launch_v1.py --batch {pin}\n')
+    p = subprocess.run(cmd, input=script, text=True, stdout=subprocess.PIPE, cwd=OUT)
+    print("VETO_SBATCH_EXIT=" + str(p.returncode), flush=True)
+    need(p.returncode == 0, "sbatch failed; do not retry")
+    job, sep, cluster = p.stdout.strip().partition(";")
+    need(job.isascii() and job.isdecimal() and int(job) > 0 and
+         (not sep or (cluster and ";" not in cluster and not any(c.isspace() for c in cluster))),
+         "unclear submission ID; inspect Slurm, do not retry")
+    print("VETO_SUBMITTED=" + job, flush=True)
+    store("submitted.json", json.dumps(dict(job=job, launch_sha256=pin)).encode())
+    print("VETO_LOG=" + str(OUT / ("veto-" + job + ".log")))
+
+
+def cpu_command():
+    return [str(PYTHON), "-IBu", str(OUT / "cpu_v1.py")]
+
+
+def run_batch(pin):
+    """Runs once on the allocated node; no submission or lookup of the login terminal."""
+    os.umask(0o077)
+    job = os.environ.get("SLURM_JOB_ID", "")
+    need(job.isascii() and job.isdecimal() and int(job) > 0 and os.environ.get("SLURM_JOB_NAME") == JOB_NAME
+         and os.environ.get("SLURM_RESTART_COUNT", "0") == "0"
+         and os.uname().nodename.split(".")[0] != "slurm-master01", "unexpected batch job")
+    need(Path.cwd() == OUT == Path(__file__).resolve().parent
+         and OUT.stat().st_uid == os.geteuid(), "batch directory")
+    need(not any(os.path.lexists(OUT / n) for n in ("started", "result.json", "completed.json")),
+         "existing CPU attempt; do not retry")
+    raw = (OUT / "launch.json").read_bytes()
+    need(sha(raw) == pin, "batch manifest pin")
+    manifest = json.loads(raw)
+    need(manifest["uid"] == user_id() and manifest["command_before_pin"] == cpu_command(),
+         "batch identity or command")
+    # A queue wait can invalidate the login checks. Do not execute a changed CPU entry point.
+    for name, digest in manifest["files"].items():
+        path = OUT / name
+        need(path.resolve(strict=True) == path and sha(path.read_bytes()) == digest, "staged " + name)
+    storage_checks()
+    quota(query("lfs", "quota", "-u", user_id(), "/scratch"))
+    rc = subprocess.run(cpu_command() + [pin], cwd=OUT, stdin=subprocess.DEVNULL).returncode
+    print("VETO_CPU_EXIT=" + str(rc), flush=True)
+    need(rc == 0, "CPU task failed; do not retry")
+    data = (OUT / "result.json").read_bytes()
+    info = json.loads(data)["execution"]
+    need(info["launch_sha256"] == pin and info["job"] == job == (OUT / "started").read_text().strip(),
          "result binding")
-    store("completed.json", json.dumps(dict(job=info["job"], srun_exit=rc, sha256=sha(report))).encode())
-    print("VETO COMPLETE job=" + info["job"] + " sha256=" + sha(report))
+    store("completed.json", json.dumps(dict(job=job, cpu_exit=rc, sha256=sha(data))).encode())
+    print("VETO COMPLETE job=" + job + " sha256=" + sha(data))
+
+
+def report():
+    """One read-only check after submission. A fast batch can start before the receipt exists."""
+    check_login()
+    need(Path.cwd() == OUT == Path(__file__).resolve().parent, "report directory")
+    receipt = json.loads((OUT / "submitted.json").read_bytes())
+    job = receipt["job"]
+    raw = (OUT / "launch.json").read_bytes()
+    manifest = json.loads(raw)
+    need(job.isascii() and job.isdecimal() and int(job) > 0 and manifest["uid"] == user_id()
+         and receipt["launch_sha256"] == sha(raw)
+         and manifest["files"]["launch_v1.py"] == sha(Path(__file__).read_bytes()), "receipt binding")
+    row = query("sacct", "-X", "-n", "-P", "-j", job, "--format=JobID,JobName,State,ExitCode,Elapsed").strip()
+    fields = row.split("|")
+    need(len(row.splitlines()) == 1 and len(fields) == 5 and fields[:2] == [job, JOB_NAME],
+         "missing or ambiguous accounting record; do not resubmit")
+    print("VETO_SLURM=" + row, flush=True)
+    if fields[2] in ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING"):
+        print("VETO NOT FINISHED; do not resubmit")
+        return
+    need(fields[2:4] == ["COMPLETED", "0:0"], "no successful completion; do not resubmit")
+    data = (OUT / "result.json").read_bytes()
+    result = json.loads(data)
+    info = result["execution"]
+    digest = sha(data)
+    done = json.loads((OUT / "completed.json").read_bytes())
+    need(done == dict(job=job, cpu_exit=0, sha256=digest)
+         and job == info["job"] == (OUT / "started").read_text().strip()
+         and info["launch_sha256"] == sha(raw) and info["launch"] == manifest, "result binding")
+    # Only show the aggregate lines, never the private result, prefix names or arbitrary log text.
+    log = (OUT / ("veto-" + job + ".log")).read_text().splitlines()
+    lines = [s for s in log if s.startswith(("VETO_", "VETO COMPLETE ", "P "))]
+    coverage = result["coverage"]
+    rows = []
+    for _, g in sorted(coverage["by_prefix"].items()):
+        values = [g["centers"], g["without_donor"], g["current"]["rank1"], g["uniform_expected"]["rank1"],
+                  g["current"]["first_and_other"], g["uniform_expected"]["first_and_other"]]
+        rows.append("P " + " ".join(map(str, values)))
+    need(len(rows) == 29 and lines == [
+        f'VETO_JOB={job} host={info["host"]}',
+        "VETO_TOTALS " + json.dumps(coverage["all_centers"], sort_keys=True),
+        "VETO_PREFIX columns: n no_donor rank1_current rank1_uniform joint_current joint_uniform",
+        *rows, "VETO_RESULT_SHA256=" + digest, "VETO_CPU_EXIT=0", f"VETO COMPLETE job={job} sha256={digest}",
+    ], "incomplete or inconsistent log")
+    print("VETO_LAUNCH_SHA256=" + sha(raw))
+    print(*lines, sep="\n")
 
 
 def emit():
@@ -178,21 +289,28 @@ def emit():
     git("merge-base", "--is-ancestor", REV, "HEAD")
     release = git("rev-parse", "HEAD").strip().decode()
     folder = "scripts/drivememdyn/veto/"
-    body = git("show", release + ":" + folder + "launch_v1.py").decode("ascii")
-    body = body.split("\ndef emit():", 1)[0]
+    source = git("show", release + ":" + folder + "launch_v1.py")
+    body = 'import base64, hashlib\nsource=base64.b64decode("""\n' + base64.encodebytes(source).decode("ascii")
+    body += '""")\nif hashlib.sha256(source).hexdigest() != "' + sha(source) + '":\n'
+    body += '    raise SystemExit("VETO STOP: damaged launcher")\nm={"__name__":"veto_v1"}\nexec(source,m)\n'
     # Data only: the exact committed modules. Keep terminal lines short.
-    body += "\nlaunch(\"" + release + "\", {\n"
+    body += 'm["launch"]("' + release + '", {\n'
     for name, pin in FILES.items():
         ref = release + ":" + folder + name if name == "cpu_v1.py" else REV + ":" + name
         b = git("show", ref)
         need(sha(b) == pin, "unreviewed " + name)
         body += '"' + name + '": """\n' + base64.encodebytes(b).decode("ascii") + '""",\n'
-    body += "})\n"
+    body += "}, source)\n"
     # Bash builtin feeds stdin; no temporary launcher, credentials or SSH.
     print("(\nset -euo pipefail\nulimit -c 0\nbuiltin printf '%s' '" +
           body.replace("'", "'\"'\"'") + "' | /usr/bin/python3 -IBS -\n)")
 
 
 if __name__ == "__main__":
-    need(sys.argv[1:] == ["--emit"], "local --emit only")
-    emit()
+    if len(sys.argv) == 3 and sys.argv[1] == "--batch":
+        run_batch(sys.argv[2])
+    elif sys.argv[1:] == ["--report"]:
+        report()
+    else:
+        need(sys.argv[1:] == ["--emit"], "use local --emit, the submitted script or login --report")
+        emit()
