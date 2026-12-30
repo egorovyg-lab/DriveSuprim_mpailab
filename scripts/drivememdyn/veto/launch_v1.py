@@ -1,4 +1,4 @@
-"""One operator-confirmed batch job. Local --emit only prints the login command."""
+"""One operator-confirmed Top-1/2 job. Local --emit only prints the login command."""
 import base64
 import hashlib
 import json
@@ -10,20 +10,25 @@ import sys
 import time
 
 
-REV = "80e4fa76a3069544b9f42ab83ee3acf007d1d5fe"
+REV = "eb6a36b1acee8772b78573945b8063a89d832ad0"
 BASE = Path("/scratch/pr0201/drivememdyn")
 RT = BASE / "runtime"
-OUT = RT / "veto-v1-80e4fa7-once01"
+OUT = RT / "veto-v1-pair-once01"
 PYTHON = RT / "envs/drivesuprim39/bin/python"
-JOB_NAME = "veto-v1"
+JOB_NAME = "veto-pair"
 FILES = {
     "scripts/drivememdyn/solution_space.py": "b70483651b5510f375a9ca90e4625687283c7a10d85cdb39e80696635cd40839",
     "scripts/drivememdyn/veto/id_coverage.py": "be88da96e116363af2fac2e339e9d62435303a8964942db1b5e2e141677b45e3",
-    "cpu_v1.py": "3b1c4d8699fd46b4a1f4e159af854538092bf501337a2df65df5f1f7e271765d",
+    "scripts/drivememdyn/veto/pair_transfer.py": "c343ba2a570251263caa1ec48226674f2ca382f2ed95e026eb0df68d5a2009f0",
+    "scripts/drivememdyn/veto/pair_bank.py": "8ae12ab19cab0eeaaa3a1d4c6e664e518962791cee0cf6e92b38961aaf0f0e91",
+    "cpu_v1.py": "b6d0894ef9976257b99aa343dae0e6152181acb81d7dd1e01b4e0873f077f9f0",
 }
+A97 = "a9-consolidated-TyZ0T4q4"
+H11 = "h1-rank-audit-367493.Kyh8bfro"
+INDEX = "70b141b4bbafea2e8d204316a4f140f1b4bd335b641692123945a7e5e67ec4cd"
 MARKERS = {
-    "a9-consolidated-TyZ0T4q4": "f747a89ccd4377d276e5faa418144b5d6d77304c654e9195d8c507343bc5c662",
-    "h1-rank-audit-367493.Kyh8bfro": "40ba577422707660dd7ead198e3c7604d9816278b1894e4c7095e39e762db78b",
+    A97: "f747a89ccd4377d276e5faa418144b5d6d77304c654e9195d8c507343bc5c662",
+    H11: "40ba577422707660dd7ead198e3c7604d9816278b1894e4c7095e39e762db78b",
 }
 
 
@@ -122,6 +127,52 @@ def admission():
     return procs
 
 
+def input_metadata():
+    """Before any claim: verify eight pins, stat only the indexed export/score records."""
+    left = 64 << 20
+
+    def checked(folder, name, pin):
+        nonlocal left
+        path = RT / folder / name
+        need(path.resolve() == path and path.is_file(), "missing or linked " + name)
+        size = path.stat().st_size
+        need(0 < size <= left, "metadata size " + name)
+        with path.open("rb") as f:
+            data = f.read(size + 1)
+        need(len(data) == size and sha(data) == pin, "metadata SHA " + name)
+        left -= size
+        return data
+
+    artifacts = {}
+    for folder, pin in MARKERS.items():
+        marker = json.loads(checked(folder, "verified.json", pin))
+        need(marker["status"] == "PASS" and marker["query_authorized"] is False, "source scope")
+        artifacts[folder] = marker["artifacts"]
+    need(artifacts[A97]["index.json"] == INDEX, "A9.7 index pin")
+    index = json.loads(checked(A97, "index.json", INDEX))
+    need(index["query_authorized"] is False and len(index["rows"]) == 1180, "A9.7 scope")
+    for name in ("execution.json", "centers.jsonl", "full-current-offsets.npy",
+                 "full-current-donors.npy", "full-current-scores.npy"):
+        checked(H11, name, artifacts[H11][name])
+
+    totals = dict(export_bytes=0, score_bytes=0)
+    for i, row in enumerate(index["rows"]):
+        need(row["origin"] in ("a8", "pilot", "remaining"), "unknown origin")
+        for kind, field in (("export", "export_bytes"), ("scores", "score_bytes")):
+            key = kind if row["origin"] == "a8" else "score/" + kind + ".json"
+            path = Path(row["files"][key]["path"])
+            tag = f"{kind} metadata row {i}"
+            need(BASE in path.parents and ".." not in path.parts, tag)
+            try:
+                st = path.lstat()
+            except OSError as exc:
+                raise SystemExit(f"VETO STOP: {tag} errno={exc.errno}") from None
+            need(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 16 << 20 and os.access(path, os.R_OK), tag)
+            totals[field] += st.st_size
+    print("VETO INPUTS OK sha256=8 exports=1180 scores=1180 (metadata only)", totals)
+    return totals
+
+
 def store(name, data):
     p = OUT / name
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -149,13 +200,14 @@ def launch(release, payload, source):
         if k.startswith(("SRUN_", "SQUEUE_", "SBATCH_")) or (k.startswith("SLURM_") and k != "SLURM_CONF"):
             del os.environ[k]
     procs = admission()
+    inputs = input_metadata()
     print("Login processes (inspect locally):\n" + procs)
-    print("Check ALL hosts and reservations: no writes to pinned inputs, Python environment or Veto output.")
-    print("One queued Veto job: 1 CPU, 2 GiB, 10 min after allocation. No automatic retry.")
-    print("Only if safe through completion, type VETO-ONCE within 90 s; otherwise Enter:", flush=True)
+    print("Check ALL hosts and reservations: no writes to pinned inputs including scores, Python or Veto output.")
+    print("One paired Veto job: 1 CPU, 2 GiB, 10 min after allocation. No automatic retry.")
+    print("Only if safe through completion, type VETO-PAIR-ONCE within 90 s; otherwise Enter:", flush=True)
     start = time.monotonic()
     with open("/dev/tty", "r") as tty:
-        need(tty.readline().strip() == "VETO-ONCE" and time.monotonic()-start < 90, "not confirmed")
+        need(tty.readline().strip() == "VETO-PAIR-ONCE" and time.monotonic()-start < 90, "not confirmed")
     again = admission()
     previous = {s.strip() for s in procs.splitlines()}
     need(all(s.strip() in previous or s.split()[-1] == "ps" for s in again.splitlines() if s.strip()),
@@ -174,7 +226,7 @@ def launch(release, payload, source):
            "--chdir=" + str(OUT), "--output=" + str(OUT / "veto-%j.log"), "--open-mode=append"]
     manifest = dict(code_revision=REV, release=release, files={n: sha(b) for n, b in data.items()},
                     sbatch=cmd, command_before_pin=cpu_command(), uid=user_id(),
-                    dirty_tracked=False, operator_confirmed=True, markers=MARKERS)
+                    dirty_tracked=False, operator_confirmed=True, markers=MARKERS, inputs=inputs)
     raw = json.dumps(manifest, sort_keys=True).encode()
     store("launch.json", raw)
     pin = sha(raw)
@@ -233,6 +285,37 @@ def run_batch(pin):
     print("VETO COMPLETE job=" + job + " sha256=" + sha(data))
 
 
+def aggregate_lines(result):
+    """Release aggregate numbers only. The private prefix keys order the anonymous rows."""
+    t = result["transfer"]
+    a = t["all_centers"]
+    groups, omitted = t["by_prefix"], t["without_target_prefix"]
+    info = result["execution"]
+    need(t["schema"] == "veto-pair-transfer-v1" and t["directed_pairs"] == 638204
+         and t["a97_marker"] == MARKERS[A97] and t["a97_index"] == INDEX and t["h11_marker"] == MARKERS[H11]
+         and t["score_bytes"] == info["launch"]["inputs"]["score_bytes"] and t["score_files"] == 1180
+         and t["cohorts"] == dict(legacy=14, fixed=1166, good=716)
+         and a["centers"] == 1180 and a["supported"] == 551 and t["rules"]["good_baseline_pdm_gte"] == .95
+         and len(groups) == 29 and set(groups) == set(omitted)
+         and all(sum(g[k] for g in groups.values()) == a[k] for k in ("centers", "supported")),
+         "pair result scope")
+    meta = {k: t[k] for k in ("cohorts", "score_bytes", "score_files", "rules", "decision")}
+    meta.update(python=info["python"].split()[0], numpy=info["numpy"])
+    lines = ["VETO_PAIR " + json.dumps(meta, sort_keys=True, allow_nan=False),
+             "VETO_TOTALS " + json.dumps(a, sort_keys=True, allow_nan=False),
+             "VETO_PREFIX columns: n supported warnings helped harmed good_changed safety_drop "
+             "current_pp matched_pp excess_pp omit_current_pp omit_excess_pp"]
+    for key, g in sorted(groups.items()):
+        c, o = g["current"], omitted[key]
+        need(all(g[k] + o[k] == a[k] for k in ("centers", "supported")), "omission scope")
+        values = [g["centers"], g["supported"], c["warnings"], c["helped"], c["harmed"],
+                  c["good_changed"], c["any_safety_drop"], c["net_pp_all"],
+                  g["uniform_matched"]["net_pp_all"], g["excess_pp_all"],
+                  o["current_pp_all"], o["excess_pp_all"]]
+        lines.append("P " + " ".join(map(str, values)))
+    return lines
+
+
 def report():
     """One read-only check after submission. A fast batch can start before the receipt exists."""
     check_login()
@@ -242,8 +325,10 @@ def report():
     raw = (OUT / "launch.json").read_bytes()
     manifest = json.loads(raw)
     need(job.isascii() and job.isdecimal() and int(job) > 0 and manifest["uid"] == user_id()
-         and receipt["launch_sha256"] == sha(raw)
-         and manifest["files"]["launch_v1.py"] == sha(Path(__file__).read_bytes()), "receipt binding")
+         and receipt["launch_sha256"] == sha(raw) and manifest["code_revision"] == REV
+         and manifest["markers"] == MARKERS and manifest["files"] == {
+             **FILES, "scripts/__init__.py": sha(b""), "launch_v1.py": sha(Path(__file__).read_bytes())},
+         "receipt binding")
     row = query("sacct", "-X", "-n", "-P", "-j", job, "--format=JobID,JobName,State,ExitCode,Elapsed").strip()
     fields = row.split("|")
     need(len(row.splitlines()) == 1 and len(fields) == 5 and fields[:2] == [job, JOB_NAME],
@@ -261,23 +346,14 @@ def report():
     need(done == dict(job=job, cpu_exit=0, sha256=digest)
          and job == info["job"] == (OUT / "started").read_text().strip()
          and info["launch_sha256"] == sha(raw) and info["launch"] == manifest, "result binding")
-    # Only show the aggregate lines, never the private result, prefix names or arbitrary log text.
+    # Bind the private result to the logged CPU digest before formatting any aggregates.
     log = (OUT / ("veto-" + job + ".log")).read_text().splitlines()
     lines = [s for s in log if s.startswith(("VETO_", "VETO COMPLETE ", "P "))]
-    coverage = result["coverage"]
-    rows = []
-    for _, g in sorted(coverage["by_prefix"].items()):
-        values = [g["centers"], g["without_donor"], g["current"]["rank1"], g["uniform_expected"]["rank1"],
-                  g["current"]["first_and_other"], g["uniform_expected"]["first_and_other"]]
-        rows.append("P " + " ".join(map(str, values)))
-    need(len(rows) == 29 and lines == [
-        f'VETO_JOB={job} host={info["host"]}',
-        "VETO_TOTALS " + json.dumps(coverage["all_centers"], sort_keys=True),
-        "VETO_PREFIX columns: n no_donor rank1_current rank1_uniform joint_current joint_uniform",
-        *rows, "VETO_RESULT_SHA256=" + digest, "VETO_CPU_EXIT=0", f"VETO COMPLETE job={job} sha256={digest}",
-    ], "incomplete or inconsistent log")
+    need(lines == ["VETO_JOB=" + job, "VETO_RESULT_SHA256=" + digest, "VETO_CPU_EXIT=0",
+                   f"VETO COMPLETE job={job} sha256={digest}"], "incomplete or inconsistent log")
+    aggregates = aggregate_lines(result)
     print("VETO_LAUNCH_SHA256=" + sha(raw))
-    print(*lines, sep="\n")
+    print(lines[0], *aggregates, *lines[1:], sep="\n")
 
 
 def emit():

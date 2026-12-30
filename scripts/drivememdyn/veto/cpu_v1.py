@@ -1,4 +1,4 @@
-"""One private CPU allocation. Only the reviewed census performs the analysis."""
+"""One private CPU allocation for the fixed, reviewed pair diagnostic."""
 import hashlib
 import json
 import os
@@ -26,7 +26,8 @@ def main():
             "expected one CPU task, 2048 MiB, no GPU")
     env["CUDA_VISIBLE_DEVICES"] = ""
     out = Path.cwd()
-    require(out == Path(__file__).resolve().parent and out.name == "veto-v1-80e4fa7-once01",
+    require(out == Path(__file__).resolve().parent and out.name == "veto-v1-pair-once01"
+            and env["SLURM_JOB_NAME"] == "veto-pair",
             "unexpected output")
     meta = (out / "launch.json").read_bytes()
     require(hashlib.sha256(meta).hexdigest() == sys.argv[1], "launch pin")
@@ -35,35 +36,30 @@ def main():
         path = out / name
         require(path.resolve() == path and hashlib.sha256(path.read_bytes()).hexdigest() == pin,
                 "source mismatch: " + name)
-    # Even a repeated scheduler step may enter the census only once.
+    # Even a repeated scheduler step may enter the diagnostic only once.
     with (out / "started").open("x") as f:
         f.write(job + "\n")
-    print("VETO_JOB=" + job, "host=" + platform.node(), flush=True)
+    print("VETO_JOB=" + job, flush=True)
     sys.path.insert(0, str(out))
-    from scripts.drivememdyn.veto import id_coverage as v
-    for mod in (v, v.s1):
+    from scripts.drivememdyn.veto import pair_bank as v
+    for mod in (v, v.ids, v.pair, v.s1):
         require(Path(mod.__file__).resolve() == out / (mod.__name__.replace(".", "/") + ".py"),
                 "foreign import")
-    result = v.census()
+    result = v.diagnose()
+    require(result["score_bytes"] == manifest["inputs"]["score_bytes"], "score size changed")
     info = dict(job=job, host=platform.node(), python=sys.version, executable=sys.executable,
-                numpy=v.np.__version__, launch_sha256=sys.argv[1], launch=manifest,
+                numpy=v.ids.np.__version__, launch_sha256=sys.argv[1], launch=manifest,
                 cpus=1, gpu=False, scoring=False, inference=False, query_authorized=False,
-                seed=None, selection="Current 50/50 first vs uniform expectation; same command, other prefix",
+                seed=None, selection="fixed Top-1/2; first Current 50/50 vs matched uniform; no backfill",
                 elapsed_before_save_s=time.monotonic()-start)
-    raw = json.dumps(dict(execution=info, coverage=result), allow_nan=False, sort_keys=True).encode()
+    raw = json.dumps(dict(execution=info, transfer=result), allow_nan=False, sort_keys=True).encode()
     require(len(raw) <= 1 << 20, "result size")
     with (out / "result.json").open("xb") as f:
         f.write(raw)
         f.flush()
         os.fsync(f.fileno())
     require((out / "result.json").read_bytes() == raw, "result readback")
-    print("VETO_TOTALS", json.dumps(result["all_centers"], sort_keys=True))
-    # Prefix names stay in the private result. No candidate records leave the job.
-    print("VETO_PREFIX columns: n no_donor rank1_current rank1_uniform joint_current joint_uniform")
-    for _, g in sorted(result["by_prefix"].items()):
-        print("P", g["centers"], g["without_donor"],
-              *(g[method][key] for key in ("rank1", "first_and_other")
-                for method in ("current", "uniform_expected")))
+    # No scores or prefix names in the log. --report formats only verified aggregates.
     print("VETO_RESULT_SHA256=" + hashlib.sha256(raw).hexdigest(), flush=True)
 
 
