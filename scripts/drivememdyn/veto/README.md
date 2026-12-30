@@ -1,9 +1,10 @@
 # V1 Memory Veto: доступность и перенос опыта
 
-**Третья проверка: [перенос риска](#перенос-отрицательного-опыта) отдельно
-от полезности перехода к Top-2.** [Однократная попытка на МГУ270](#мгу270-одна-попытка-диагностики-риска)
-только после проверки публикации. Покрытие `382737` и пара `382944` завершены.
-Не отправлять повторно. [Результат пары и ограничения](../../../docs/drivememdyn/STATE.md#v1-парная-диагностика-382944).
+**Все три однократные попытки завершены. Не отправлять повторно.**
+[Покрытие `382737`](../../../docs/drivememdyn/STATE.md#v1-покрытие-id-на-старом-банке) ·
+[пара `382944`](../../../docs/drivememdyn/STATE.md#v1-парная-диагностика-382944) ·
+[риск и замена `382957`](../../../docs/drivememdyn/STATE.md#v1-диагностика-риска-382957).
+Последняя проверка разделяет [обнаружение риска и полезность перехода к Top-2](#перенос-отрицательного-опыта).
 
 `id_coverage.census()` — описательная перепись на **старых**
 1180 центрах. Не меняет выбор, ничего не записывает, не вызывает модель и scorer.
@@ -213,7 +214,7 @@ matched uniform на 1180 и при каждом из 29 исключений. �
 
 ## МГУ270: предварительная проверка входов
 
-Для риска проверка **встроена** в блок 1 и не требует отдельной команды. На login
+Для риска проверка встроена в блок 1 [архивной команды](#мгу270-одна-попытка-диагностики-риска). На login
 до записи проверяются SHA256 двух маркеров, индекса A9.7 и пяти файлов H1.1
 (суммарно до 64 МиБ), наличие, тип, разрешение на чтение и размер каждого из
 1180 экспортов и 1180 файлов оценок (до 16 МиБ на файл). Это не проверка содержимого
@@ -243,6 +244,10 @@ matched uniform на 1180 и при каждом из 29 исключений. �
 
 ## МГУ270: одна попытка диагностики риска
 
+**[Архив команд задания `382957`](https://github.com/egorovyg-lab/DriveSuprim_mpailab/blob/8225c8ce5d4d38c01790fb3f3c3db84c8d87a4c0/scripts/drivememdyn/veto/README.md#мгу270-одна-попытка-диагностики-риска).**
+Попытка `veto-v1-risk-once01` израсходована. Блок 1 больше не выполнять,
+каталог не менять. Блок 2 (`--report`) только читает сохранённые результаты.
+
 **Правило Veto для всех команд на МГУ270.** Для фильтров `ps -u`, `squeue -u`
 и `lfs quota -u` брать числовой UID текущего сеанса (`id -u` / `os.geteuid()`),
 не имя, `$USER` или число из имени. `pr0201` остаётся проверкой разрешённого
@@ -256,109 +261,12 @@ matched uniform на 1180 и при каждом из 29 исключений. �
 файлы от конкурентной записи. Дубль с именем `veto-risk`, занятый каталог,
 неясность с блокировками, записью или квотой — стоп. Не отменять чужие задания.
 
-### 1. Поставить в очередь один раз
-
-Только оператор после проверки публикации `76a7b73` и прав на чтение старого
-A9.7, включая оценки, H1.1 и собственной квитанции Veto 382944 для сверки.
-Если другой блок ещё ждёт ввода, запуск риска уже подтверждали или статус
-неизвестен — стоп. `--emit` не даёт дополнительной попытки.
-Не удалять и не переименовывать каталог даже после ошибки.
-
-Вставить целиком в интерактивный Bash `pr0201@slurm-master01`. До подтверждения
-не создаёт файлов проекта. Из GitHub в память читаются семь файлов точной
-ревизии `76a7b73` без токена, клонирования или изменения рабочих копий. Сначала
-проверяется SHA256 `launch_v1.py`, затем по его таблице — `cpu_v1.py` и пять
-модулей из `ed61118`: `solution_space.py`, `id_coverage.py`, `pair_transfer.py`,
-`pair_bank.py`, `risk_transfer.py`. `VETO SOURCE OK` означает только проверку исходников.
-
-```bash
-(
-set -eu
-ulimit -c 0
-unset SSLKEYLOGFILE
-[[ -t 0 && $(id -un)@$(hostname -s) == pr0201@slurm-master01 && -z ${SLURM_JOB_ID:-} ]] || { echo "VETO STOP: use login TTY"; exit 1; }
-command -v sbatch >/dev/null || { echo "VETO STOP: sbatch unavailable"; exit 1; }
-/usr/bin/python3 -IBS -c '
-import base64, hashlib, http.client
-rev="76a7b73882968b92a58164044d3fe87318917021"
-d="scripts/drivememdyn/veto/"
-h=http.client.HTTPSConnection("api.github.com",timeout=15)
-def get(path,pin):
-    url="/repos/egorovyg-lab/DriveSuprim_mpailab/contents/"+path+"?ref="+rev
-    h.request("GET",url,headers={"Accept":"application/vnd.github.raw+json","User-Agent":"veto-v1"})
-    r=h.getresponse()
-    if r.status!=200: raise SystemExit(f"VETO STOP: GitHub HTTP {r.status}")
-    b=r.read(65536)
-    if hashlib.sha256(b).hexdigest()!=pin: raise SystemExit("VETO STOP: SHA256 "+path)
-    return b
-m={"__name__":"veto_v1"}
-try:
-    source=get(d+"launch_v1.py","569044c009252d3de9195ed9ea4b6eab2575adaac4a10971579d257b3c1776b1")
-    exec(source,m)
-    data={}
-    for name,pin in m["FILES"].items():
-        b=get(d+name if name=="cpu_v1.py" else name,pin)
-        data[name]=base64.b64encode(b).decode("ascii")
-except (OSError,http.client.HTTPException) as e:
-    raise SystemExit("VETO STOP: GitHub "+type(e).__name__) from None
-finally:
-    h.close()
-print("VETO SOURCE OK",rev,"sha256=7",flush=True)
-m["launch"](rev,data,source)
-'
-)
-```
-
-Перед подтверждением проверить `VETO REFERENCE OK job=382944`, `VETO INPUTS OK`,
-список процессов login, записи вне Slurm и резервы на всех узлах.
-Никто не должен менять входы, окружение Python или
-каталог Veto до завершения, включая ожидание в очереди. Проверка `.lock` в
-корне проекта и `runtime` — только снимок существующих блокировок. Совместное
-чтение закреплённых входов допустимо. При сомнении нажать Enter.
-
-Если конфликтов нет, ввести `VETO-RISK-ONCE` в течение 90 с. После повторных проверок
-эксклюзивно создаётся `runtime/veto-v1-risk-once01`. Одна отправка через
-`sbatch --parsable --no-requeue`: `batch`, 1 узел, 1 задача, 1 CPU, 2048 МиБ,
-без GPU, до 10 минут **после выделения**. Дождаться `VETO_SBATCH_EXIT=0`,
-`VETO_SUBMITTED=<ID>` и `VETO_LOG=…`. Сохранить ID и `VETO_LAUNCH_SHA256`.
-Можно закрыть терминал. **Это подтверждает отправку, а не результат.**
-При обрыве, неясном ID или ошибке не отправлять повторно.
-
-Перед CPU на узле заново проверяются SHA256 launcher, манифеста, исходников,
-маркеры, блокировки, место, inode и квота. План записи: 4 каталога с корнем,
-14 файлов (7 исходников, пустой `__init__.py`, `launch.json`, `submitted.json`,
-`veto-<ID>.log`, `started`, `result.json`, `completed.json`). Результат до
-1 МиБ, резерв 64 МиБ и 64 inode, не гарантия размера лога или доступности
-места после проверок. Экспорты и оценки не копируются.
-
-### 2. Прочитать статус и проверить результат
-
-Только после получения ID и `VETO_LOG`. На том же login выполнить отдельный
-блок. Он читает квитанцию, один раз вызывает `sacct` по ID и ничего не ставит
-в очередь. Не требует повторной загрузки с GitHub.
-
-```bash
-(
-set -euo pipefail
-ulimit -c 0
-[[ $(id -un)@$(hostname -s) == pr0201@slurm-master01 && -z ${SLURM_JOB_ID:-} ]] || { echo "VETO STOP: use login"; exit 1; }
-cd -- /scratch/pr0201/drivememdyn/runtime/veto-v1-risk-once01 || exit 1
-[[ -f launch_v1.py && ! -L launch_v1.py ]] || { echo "VETO STOP: launcher file"; exit 1; }
-echo "569044c009252d3de9195ed9ea4b6eab2575adaac4a10971579d257b3c1776b1  launch_v1.py" | sha256sum --check --status - || { echo "VETO STOP: launcher pin"; exit 1; }
-/usr/bin/python3 -IBS ./launch_v1.py --report
-)
-```
-
-`VETO NOT FINISHED` — ожидание или исполнение, не ошибка и не повод для новой
-отправки. Позже можно выполнить **только блок 2**. Нет однозначной записи
-`sacct` — завершение не подтверждено. При ошибке сообщить этап, ID и причину
-без приватных путей. Не пересылать весь лог, JSON или список процессов.
+### Как читать отчёт 382957
 
 Для принятия нужны `VETO_SLURM=<ID>|veto-risk|COMPLETED|0:0|…` и совпадение ID
-и `VETO_LAUNCH_SHA256` с отправкой. Прислать строки `VETO SOURCE OK`,
-`VETO REFERENCE OK`, `VETO INPUTS OK`, `VETO_LAUNCH_SHA256`, `VETO_SBATCH_EXIT`,
-`VETO_SUBMITTED` и вывод блока 2. Он сверяет `VETO_JOB`, SHA256 результата
-с `VETO_RESULT_SHA256` и `VETO COMPLETE`, `VETO_CPU_EXIT=0` и печатает:
+и `VETO_LAUNCH_SHA256` с отправкой. Блок 2 сверяет `VETO_JOB`, SHA256 результата
+с `VETO_RESULT_SHA256` и `VETO COMPLETE`, `VETO_CPU_EXIT=0` и печатает агрегаты.
+Не пересылать приватные файлы или список процессов.
 
 - `VETO_META` — правила, объём, окружение и решения. `VETO_RISK` — обнаружение
   на всём покрытии. Матрицы ошибок и совпадения компонент — до прореживания.
