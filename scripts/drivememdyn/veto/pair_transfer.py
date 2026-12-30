@@ -115,8 +115,11 @@ def _effects(rows, n, uniform):
     def weight(s):
         return s.probability if uniform else int(s.current_sign == 1)
 
-    weighted = [(weight(r.signal), r) for r in rows]
+    return _weighted_effects([(weight(r.signal), r) for r in rows], n)
 
+
+def _weighted_effects(weighted, n):
+    """One (event weight, observation) per supported center, including weight zero."""
     def total(value):
         return math.fsum(w * value(r) for w, r in weighted)
 
@@ -130,7 +133,7 @@ def _effects(rows, n, uniform):
         loss_pp_sum=100 * total(lambda r: max(-r.delta, 0)),
         worst_possible_loss_pp=float(100 * max((max(-r.delta, 0) for w, r in weighted if w), default=0)),
         net_pp_all=_mean_pp(net, n),
-        net_pp_supported=_mean_pp(net, len(rows)),
+        net_pp_supported=_mean_pp(net, len(weighted)),
         good_changed=total(lambda r: r.good),
         good_harmed=total(lambda r: r.good and r.delta < 0),
         good_loss_pp_sum=100 * total(lambda r: max(-r.delta, 0) if r.good else 0),

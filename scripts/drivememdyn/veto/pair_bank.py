@@ -75,25 +75,33 @@ def _checked(c, row, sc):
     return forward
 
 
-def _outcomes(centers, plan):
+def _outcomes(centers, plan, *, with_risk=False):
     # Re-open only the pinned index, not the exports. A score record has no token:
     # identity comes from its exact path, SHA, complete ID set and baseline parity.
     rows = s1.bank(s1.SOURCE / "verified.json", s1.SOURCE / "index.json")
     require(len(rows) == len(centers) == len(plan), "score population")
     refs = [_reference(c, row) for c, row in zip(centers, rows)]
     needed = {p.token: set() for p in plan}
+    first = {p.token: set() for p in plan}
     for p in plan:
         for token in p.donors:
             needed[token].update((p.first, p.second))
+            if with_risk:
+                first[token].add(p.first)
 
-    # Validate the whole bank, but retain only requested donor PDMs and the two
-    # grading records on support. A center can have both roles for different pairs.
+    # Keep the original PDM-only projection by default. Risk also needs SAFETY
+    # for IDs used as a target's first candidate, not the donor's own winner.
     donors, targets, nbytes = {}, {}, 0
     for c, row, ref, p in zip(centers, rows, refs, plan):
         sc, size = _read_scores(*ref)
         nbytes += size
         metrics = _checked(c, row, sc)
-        donors[c.token] = {k: metrics[str(k)]["pdm_score"] for k in needed[c.token]}
+        if with_risk:
+            donors[c.token] = {
+                k: {f: metrics[str(k)][f] for f in (FIELDS if k in first[c.token] else ("pdm_score",))}
+                for k in needed[c.token]}
+        else:
+            donors[c.token] = {k: metrics[str(k)]["pdm_score"] for k in needed[c.token]}
         if p.donors:
             targets[c.token] = {k: {field: metrics[str(k)][field] for field in FIELDS}
                                 for k in (p.first, p.second)}

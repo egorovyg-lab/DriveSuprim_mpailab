@@ -8,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 from scripts.drivememdyn.veto import pair_bank as bank
+from scripts.drivememdyn.veto import risk_transfer as risk
 from scripts.drivememdyn.veto.test_id_coverage import example, ranks
 from scripts.drivememdyn.veto.test_pair_transfer import metrics, SAFETY
 
@@ -155,6 +156,29 @@ class BankTest(unittest.TestCase):
         self.assertEqual(donors[plan[0].token], {4: .25, 7: .75})
         self.assertEqual(list(targets), [plan[2].token])
         self.assertEqual(set(targets[plan[2].token]), {4, 7})
+
+    def test_risk_reads_only_requested_donor_fields_and_uses_same_pins(self):
+        plan = bank.pair.prepare(self.centers, *self.arrays)
+        donors, targets, _, _ = bank._outcomes(self.centers, plan, with_risk=True)
+        self.assertEqual([sorted(donors[c.token]) for c in self.centers], [[4, 7], [], [], [4, 7], []])
+        self.assertEqual(donors[plan[0].token], {4: metrics(.25), 7: {"pdm_score": .75}})
+        self.assertEqual(targets[plan[2].token], {4: metrics(.95), 7: metrics(.7)})
+        with patch.object(risk, "_audit") as audit, patch.object(bank, "_read_scores",
+                                                                 wraps=bank._read_scores) as read:
+            t = risk.diagnose()
+            audit.assert_called_once()
+            self.assertEqual(read.call_count, 5)
+        self.assertEqual((t["score_files"], t["supported"], t["risk"]["target_flags"]), (5, 1, 0))
+        self.assertEqual(t["classes"]["L"]["current"]["good_harmed"], 1)
+        self.assertEqual(t["classes"]["L"]["uniform_matched"]["net_pp_all"], -2.5)
+        # A drift in coverage must stop the read, not become a missing label.
+        with patch.object(bank, "_read_scores") as read, patch.object(bank, "SUPPORTED", 2):
+            with self.assertRaisesRegex(ValueError, "support"):
+                risk.diagnose()
+            read.assert_not_called()
+        self.refs[-1]["sha256"] = "0"*64
+        with self.assertRaisesRegex(ValueError, "score SHA"):
+            risk.diagnose()
 
     def test_fail_before_scores_on_population_support_or_ranking_change(self):
         with patch.object(bank, "_read_scores") as read:
