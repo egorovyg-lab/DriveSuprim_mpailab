@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from scripts.drivememdyn.veto import confirmation
 from scripts.drivememdyn.veto import pair_bank as bank
 from scripts.drivememdyn.veto import risk_transfer as risk
 from scripts.drivememdyn.veto.test_id_coverage import example, ranks
@@ -179,6 +180,34 @@ class BankTest(unittest.TestCase):
         self.refs[-1]["sha256"] = "0"*64
         with self.assertRaisesRegex(ValueError, "score SHA"):
             risk.diagnose()
+
+    def test_confirmation_with_real_projection_and_no_replay(self):
+        # Baselines of 0, 2 and 3 all have ID 4. Change the same safety field
+        # in every copy; the existing safe oracle (limited by a different field) stays fixed.
+        for i in (0, 2, 3):
+            path = Path(self.refs[i]["path"])
+            sc = json.loads(path.read_bytes())
+            for m in (sc["baseline"], sc["baseline_repeat"], sc["forward"]["4"], sc["reverse"]["4"]):
+                m[SAFETY[0]] = .5
+            self.refs[i].update(save(path, sc))
+        with patch.object(confirmation, "_audit") as audit, patch.object(
+                bank, "_read_scores", wraps=bank._read_scores) as read, patch.object(
+                risk, "evaluate", side_effect=AssertionError("replay")):
+            t = confirmation.diagnose()
+            audit.assert_called_once()
+            self.assertEqual(read.call_count, 5)
+        self.assertEqual((t["score_files"], t["supported"], t["target_flags"]), (5, 1, 1))
+        self.assertEqual(t["raw"]["C"]["triple"], 1)
+        self.assertEqual(t["raw"]["U_C+"]["triple"], 1)
+        self.assertEqual(t["raw"]["B"]["high"], 1)
+        self.assertEqual(t["primary"]["status"], "constant_E")
+        with patch.object(bank, "_read_scores") as read, patch.object(bank, "SUPPORTED", 2):
+            with self.assertRaisesRegex(ValueError, "support"):
+                confirmation.diagnose()
+            read.assert_not_called()
+        self.refs[-1]["sha256"] = "0"*64
+        with self.assertRaisesRegex(ValueError, "score SHA"):
+            confirmation.diagnose()
 
     def test_fail_before_scores_on_population_support_or_ranking_change(self):
         with patch.object(bank, "_read_scores") as read:
