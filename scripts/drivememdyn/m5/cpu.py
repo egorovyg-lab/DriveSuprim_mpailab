@@ -17,7 +17,7 @@ from scripts.drivememdyn.m5 import keys, plan, report
 from scripts.drivememdyn.mvp import replay, selector
 
 
-SCHEMA = "core-m5-offline-v1"
+SCHEMA = "core-m5-offline-v2"
 REPEATS = 100
 SEED = 42
 

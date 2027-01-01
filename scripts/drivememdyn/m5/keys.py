@@ -18,7 +18,8 @@ from scripts.drivememdyn.m5 import plan
 from scripts.drivememdyn.mvp import replay
 
 
-SCHEMA = "core-m5-keys-v1"
+SERIES = "core-m5-id"
+SCHEMA = "core-m5-keys-v2"
 PASSES = ("P1", "P2")
 CENTERS = 1180
 FROZEN = {**run_stability.SOURCES, **{"scripts/drivememdyn/" + name: pin for name, pin in {
@@ -38,7 +39,7 @@ def job_context(stage):
     require(job.isdigit() and env["M5_AUDIT_OK"] == "yes" and env["PYTHONHASHSEED"] == "42"
             and all(env[k] == "1" for k in ("SLURM_NNODES", "SLURM_NTASKS", "SLURM_CPUS_PER_TASK"))
             and 36_000_000_000 <= int(env["M5_OTHER_NEW_UPPER_BYTES"]) <= 296_000_000_000
-            and out.parent == RUNTIME and out.name.startswith(f"core-m5-{stage}-{job}.")
+            and out.parent == RUNTIME and out.name.startswith(f"{SERIES}-{stage}-{job}.")
             and out.resolve(strict=True) == out, "Expected audited M5 allocation")
     return out, dict(job=job, revision=rev, dirty=False, frozen=FROZEN,
                      protocol_sha256=s1.digest(Path(__file__).with_name("PROTOCOL.md").read_bytes()),
@@ -81,15 +82,32 @@ def observation_source():
     return observe
 
 
+def check_order(row, vectors):
+    """Undo the archive permutation and verify this pass's natural key bytes."""
+    original, moved = row["original_ids"], row["moved"]
+    require(type(moved) is int and (original is None) == (moved == 0), "Missing or redundant source order")
+    source = row["candidate_ids"] if original is None else original
+    diff, _, (_, inverse) = parity.alignment(source, row["candidate_ids"])
+    b = row["original_selected_local"]
+    require(diff["same_set"] and moved == diff["different_positions"]
+            and type(b) is int and 0 <= b < 256 and source[b] == row["baseline_id"]
+            and inverse[b] == row["archive"]["scalars"]["selected_local"]["left"],
+            "Source ID order or selection mismatch")
+    natural = vectors[inverse] if moved else vectors
+    require(s1.digest(natural.tobytes(order="C")) == row["original_keys_sha256"],
+            "Source key order mismatch")
+
+
 def align(origin, expected, scene, raw):
-    """Move hidden rows with the action ID, never with the score rank."""
+    """Canonicalize outputs only. Never change the refinement input or rerank."""
+    require(origin == "a8" or origin in plan.NATIVE, "Unknown export origin")
     actual = scene["export"]
     ids, b = actual["candidate_ids"], actual["selected_local"]
     target = expected["candidate_ids"]
     diff, _, (_, order) = parity.alignment(target, ids)
-    require(diff["same_set"] and (diff["same_order"] or origin == "a8")
-            and type(b) is int and 0 <= b < 256 and ids[b] == actual["baseline_id"],
-            "Changed actions/order or inconsistent local selection")
+    require(diff["same_set"] and type(b) is int and 0 <= b < 256 and ids[b] == actual["baseline_id"],
+            "Changed action set or inconsistent local selection")
+    source_pin = s1.digest(raw.tobytes(order="C"))
     aligned = actual
     if not diff["same_order"]:
         aligned = dict(actual, selected_local=order.index(b),
@@ -102,10 +120,13 @@ def align(origin, expected, scene, raw):
     require(aligned["token"] == expected["token"] and aligned["candidate_ids"] == target
             and aligned["baseline_id"] == expected["baseline_id"], "Wrong archive identity")
     latent._check(latent.PlanKeys(expected["token"], tuple(target), torch.from_numpy(raw)))
-    return raw, dict(token=expected["token"], candidate_ids=target, baseline_id=expected["baseline_id"],
-                     inputs=scene["inputs"], moved=diff["different_positions"],
-                     original_ids=ids if not diff["same_order"] else None,
-                     archive=archive, head_replay=scene["head_replay"])
+    row = dict(token=expected["token"], candidate_ids=target, baseline_id=expected["baseline_id"],
+               inputs=scene["inputs"], moved=diff["different_positions"],
+               original_ids=ids if not diff["same_order"] else None,
+               original_selected_local=b, original_keys_sha256=source_pin,
+               archive=archive, head_replay=scene["head_replay"])
+    check_order(row, raw)
+    return raw, row
 
 
 def capture(episodes, saved, teacher, observe, prior):
@@ -233,6 +254,7 @@ def main():
     print(label + "_SHA256=" + pins[label + ".json"])
     print(label, "FORWARDS", CENTERS-4, "REUSED", 4, "HEADS_EXACT", (CENTERS-4)*9,
           "REALIGNED", sum(r["moved"] > 0 for r in rows),
+          "MOVED_ROWS", sum(r["moved"] for r in rows),
           "ARCHIVE_EXACT_AFTER_ALIGNMENT", sum(r["archive"]["exact"] for r in rows))
     if previous:
         stage_marker(out, SCHEMA, pins, context)
@@ -245,7 +267,7 @@ def restore(root, marker_pin, context, schedule):
     pins = marker["artifacts"]
     require(marker["status"] == "PASS" and marker["schema"] == SCHEMA
             and marker["query_authorized"] is False and marker["revision"] == context["revision"]
-            and marker["job"].isdigit() and root.name.startswith("core-m5-gpu-" + marker["job"] + ".")
+            and marker["job"].isdigit() and root.name.startswith(SERIES + "-gpu-" + marker["job"] + ".")
             and set(pins) == {"plan.json", "P1.json", "P2.json", "P1.npy", "P2.npy"}
             and read(root / "plan.json", pins["plan.json"]) == schedule, "GPU seal or plan mismatch")
     original = read(replay.PLAN, replay.PINS["plan"])
@@ -269,9 +291,10 @@ def restore(root, marker_pin, context, schedule):
         keys = []
         for i, (ep, r, a) in enumerate(zip(schedule["episodes"], record["rows"], first["rows"])):
             require(ep["token"] == r["token"] and r["reused"] is (i in reused)
-                    and all(a[k] == r[k] for k in ("token", "inputs", "candidate_ids", "baseline_id", "photos"))
-                    and (not r["moved"] or ep["origin"] == "a8"), "Scene binding")
+                    and all(a[k] == r[k] for k in ("token", "inputs", "candidate_ids", "baseline_id", "photos")),
+                    "Scene binding")
             stability.check_scene(r)
+            check_order(r, data[i])
             key = latent.PlanKeys(ep["token"], tuple(r["candidate_ids"]), torch.from_numpy(data[i]))
             latent._check(key)
             keys.append(key)

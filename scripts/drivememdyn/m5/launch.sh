@@ -6,7 +6,8 @@ ulimit -c 0
 stage=${1:?Missing stage}
 trap 'rc=$?; echo "CORE M5 $stage launcher exit=$rc"' EXIT
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0
-[[ $# == 1 && ( $stage == gpu || $stage == cpu ) && ${SLURM_JOB_NAME:?} == core-m5-"$stage" ]]
+series=core-m5-id
+[[ $# == 1 && ( $stage == gpu || $stage == cpu ) && ${SLURM_JOB_NAME:?} == "$series-$stage" ]]
 [[ ${M5_AUDIT_OK:?Check jobs, locks, non-Slurm windows, quota and allocated peak} == yes ]]
 [[ ${M5_OTHER_NEW_UPPER_BYTES:?Audited upper excluding both M5 stages} =~ ^[1-9][0-9]{10,11}$ ]]
 (( M5_OTHER_NEW_UPPER_BYTES >= 36000000000 && M5_OTHER_NEW_UPPER_BYTES + 4000000000 <= 300000000000 ))
@@ -34,17 +35,18 @@ for lock in h1-spatial.lock e7-phase.lock e9-cross.lock; do
     exec {fd}<"$R/$lock"
     flock -sn "$fd"
 done
-prefix=core-m5-$stage-$SLURM_JOB_ID
+prefix=$series-$stage-$SLURM_JOB_ID
 log=$R/$prefix.log
 shopt -s nullglob
-prior=("$R"/core-m5-"$stage"-*)
+prior=("$R/$series-$stage-"*)
 [[ ${#prior[@]} == 1 && ${prior[0]} == "$log" && -f $log && ! -L $log && -O $log && ! -s $log ]]
 if [[ $stage == gpu ]]; then
     [[ $host != cn18 && ${SLURM_JOB_GPUS:?} != *,* && $SLURM_JOB_GPUS != -1 ]]
     [[ ${CUDA_VISIBLE_DEVICES:?} != *,* && $CUDA_VISIBLE_DEVICES != -1 ]]
+    export CUDA_CACHE_MAXSIZE=67108864
 else
     [[ -z ${SLURM_JOB_GPUS:-} && ${M5_GPU_SHA256:?External GPU marker SHA} =~ ^[a-f0-9]{64}$ ]]
-    [[ ${M5_GPU_RUN:?Verified GPU output} =~ ^/scratch/pr0201/drivememdyn/runtime/core-m5-gpu-[0-9]+\.[[:alnum:]]{8}$ ]]
+    [[ ${M5_GPU_RUN:?Verified GPU output} =~ ^"$R/$series-gpu-"[1-9][0-9]*\.[[:alnum:]]{8}$ ]]
     [[ $(realpath -e "$M5_GPU_RUN") == "$M5_GPU_RUN" && -O $M5_GPU_RUN && -d $M5_GPU_RUN ]]
     gpu_log=${M5_GPU_RUN%.*}.log
     [[ -f $gpu_log && ! -L $gpu_log && -O $gpu_log ]]
@@ -56,6 +58,7 @@ fi
 
 budget() {
     local usage total
+    # One shared cap for the original STOP (383265) and both M5-ID stages.
     usage=$(du -sB1 -- "$R"/core-m5-*)
     total=$(awk '{s+=$1} END{printf "%.0f",s}' <<< "$usage")
     [[ $total =~ ^[0-9]+$ ]]
